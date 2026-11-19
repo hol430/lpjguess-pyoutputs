@@ -1,0 +1,89 @@
+"""Data selection and exports shared by the output explorers."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Collection, Hashable, Sequence
+from dataclasses import dataclass
+from io import BytesIO
+from typing import Generic, TypeVar
+from warnings import catch_warnings, simplefilter
+
+import pandas as pd
+
+from .metadata import get_output_metadata
+from .plot import _PreparedPlot, _static_plot
+
+T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class Result(Generic[T]):
+    value: T | None = None
+    warnings: tuple[str, ...] = ()
+    error: str | None = None
+
+
+def capture(action: Callable[[], T]) -> Result[T]:
+    value, error = None, None
+    with catch_warnings(record=True) as caught:
+        simplefilter("always")
+        try:
+            value = action()
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+    return Result(value, tuple(dict.fromkeys(str(item.message) for item in caught)), error)
+
+
+class SelectedData:
+    """Cache the last successful read within a single browser session."""
+
+    def __init__(self) -> None:
+        self._key: Hashable | None = None
+        self._result: Result[pd.DataFrame] = Result()
+
+    def read(self, key: Hashable, load: Callable[[], pd.DataFrame]) -> Result[pd.DataFrame]:
+        if key == self._key:
+            return self._result
+        result = capture(load)
+        if result.value is not None:
+            self._key, self._result = key, result
+        return result
+
+
+def keep_selection(selected: Sequence[str], choices: Collection[str],
+                   default: Sequence[str]) -> list[str]:
+    return [value for value in selected if value in choices] or [value for value in default if value in choices]
+
+
+def output_choices(outputs: Sequence[str]) -> dict[str, dict[str, str]]:
+    groups: dict[str, dict[str, str]] = {}
+    for output in outputs:
+        entry = get_output_metadata(output)
+        if entry is None:
+            group, label = "Other outputs", output
+        else:
+            group = entry.name.strip() or "Other outputs"
+            label = f"{entry.temporal_resolution.title()} {entry.aggregation_level.title()}-level {entry.description} [{output}]"
+        groups.setdefault(group, {})[output] = label
+    return dict(sorted(groups.items()))
+
+
+def column_sets(data: pd.DataFrame, file_keys: Sequence[str]) -> tuple[list[str], list[str]]:
+    by_file = data.groupby(list(file_keys), sort=False, observed=True, dropna=False)["variable"].unique()
+    common = set.intersection(*(set(columns) for columns in by_file)) if len(by_file) else set()
+    variables = data["variable"].unique()
+    return [column for column in variables if column in common], sorted(variables)
+
+
+@dataclass(frozen=True)
+class PlotOptions:
+    columns: tuple[str, ...]
+    common_yaxis: bool
+    facets: tuple[str, ...]
+    colour: str
+
+
+def plot_image(plot: _PreparedPlot, format: str) -> bytes:
+    with BytesIO() as buffer:
+        _static_plot(plot).save(buffer, format=format, width=12, height=8, dpi=150, verbose=False)
+        return buffer.getvalue()

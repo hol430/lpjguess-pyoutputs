@@ -1,0 +1,155 @@
+"""Read LPJ-GUESS DAVE simulation outputs."""
+
+from collections.abc import Sequence
+from math import isfinite
+from pathlib import Path
+
+import pandas
+
+RepoPath = str | Path
+
+# Stale threshold in seconds. Output files are considered stale if their mtime
+# is more than this many seconds older than the most recent output file in the
+# same directory.
+_STALE_THRESHOLD = 10
+
+
+def _nonnegative(value: float, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be a non-negative finite number")
+
+def _ozflux_dir(repo: Path) -> Path:
+    return repo / "benchmarks" / "ozflux"
+
+def _is_repository(path: Path) -> bool:
+    settings = _ozflux_dir(path) / "settings.ins"
+    return settings.exists()
+
+def _validate_repos(repos: RepoPath | Sequence[RepoPath]) -> list[Path]:
+    """
+    Validates that the given paths are valid repositories.
+
+    Args:
+        repos: One or more paths to the repositories to validate.
+
+    Returns:
+        list[Path]: The validated repository paths as Path objects.
+
+    Raises:
+        ValueError: If any of the given paths are not valid repositories.
+    """
+    if isinstance(repos, (str, Path)):
+        repos = [repos]
+
+    paths = [Path(repo).resolve() for repo in repos]
+    for path in paths:
+        if not path.is_dir():
+            raise ValueError(f"Repository does not exist: {path}")
+        if not _is_repository(path):
+            raise ValueError(f"Repository is missing settings.ins: {path}")
+    return paths
+
+def _stem(output: str) -> str:
+    # TODO: if given file_X resolve that to the mapped output file name in the
+    # instruction file.
+    if output.startswith("file_"):
+        output = output[len("file_"):]
+
+    if output.endswith(".out"):
+        output = output[:-len(".out")]
+
+    return output
+
+def _get_output_path(repo: Path, output: str, site: str, stale_threshold_secs: float) -> Path:
+    out_dir = _ozflux_dir(repo) / site / "out"  # TODO: read from instruction file
+    if not out_dir.is_dir():
+        raise ValueError(f"Site is missing output directory: {out_dir}")
+
+    # Remove optional "file_" prefix and ".out" suffix from the output name.
+
+    output = f"{_stem(output)}.out"
+    output_path = out_dir / output
+    if not output_path.is_file():
+        raise FileNotFoundError(f"Output file does not exist: {output_path}")
+
+    newest_ns = max(f.stat().st_mtime_ns for f in out_dir.glob("*.out") if f.is_file())
+    if newest_ns - output_path.stat().st_mtime_ns > stale_threshold_secs * 1e9:
+        raise ValueError(f"Output file {output} is stale in repository {repo} for site {site}.")
+
+    return output_path
+
+def _dimensions(df: pandas.DataFrame) -> list[str]:
+    """
+    Returns the list of dimension columns in the given DataFrame. Dimension columns are those that are not data columns.
+    """
+    dim_columns = {"Lon", "Lat", "Date", "Year", "Day", "timestep", "layer",
+                   "stand", "patch", "pft", "indiv", "depth_top", "depth_bottom"}
+    return [col for col in df.columns if col in dim_columns]
+
+def _normalise(df: pandas.DataFrame) -> pandas.DataFrame:
+    """
+    Put measurements in long form and derive Date from the time columns.
+    """
+    if "Year" in df:
+        time_columns = ["Year"]
+        years = df["Year"].astype(str)
+        if "Day" in df:
+            dates = pandas.to_datetime(years, format="%Y")
+            dates += pandas.to_timedelta(df["Day"], unit="D")
+            time_columns.append("Day")
+            if "timestep" in df:
+                dates += pandas.to_timedelta(df["timestep"], unit="h")
+                time_columns.append("timestep")
+        else:
+            dates = pandas.to_datetime(years + "-12-31", format="%Y-%m-%d")
+        df = df.drop(columns=time_columns).assign(Date=dates)
+    elif "Date" not in df:
+        raise ValueError(f"Cannot calculate date from columns: {', '.join(df.columns)}")
+    else:
+        df = df.assign(Date=pandas.to_datetime(df["Date"]))
+
+    # Pivot on all data columns into a "long" format.
+    dim_columns = _dimensions(df)
+    data_columns = [col for col in df.columns if col not in dim_columns]
+    df = df.melt(id_vars=dim_columns, value_vars=data_columns,
+                 var_name="variable", value_name="value")
+    return df
+
+def read_dave(repos: RepoPath | Sequence[RepoPath],
+              outputs: str | Sequence[str],
+              sites: str | Sequence[str], *,
+              stale_threshold_secs: float = _STALE_THRESHOLD) -> pandas.DataFrame:
+    """
+    Reads simulation outputs from the given repositories and returns them as a pandas DataFrame.
+
+    Args:
+        repos: One or more paths to repositories containing the simulation outputs.
+        outputs (str | Sequence[str]): The names of the output files to read from each repository.
+        sites (str | Sequence[str]): The sites for which to read the simulation outputs.
+        stale_threshold_secs: Maximum age relative to the newest output in the site directory.
+
+    Returns:
+        pandas.DataFrame: A DataFrame containing the combined simulation outputs.
+    """
+    _nonnegative(stale_threshold_secs, "stale_threshold_secs")
+    paths = _validate_repos(repos)
+
+    # Convert scalar inputs to lists.
+    if isinstance(outputs, str):
+        outputs = [outputs]
+    if isinstance(sites, str):
+        sites = [sites]
+
+    frames = []
+    for output in outputs:
+        for repo in paths:
+            for site in sites:
+                site_path = _get_output_path(repo, output, site, stale_threshold_secs)
+                frame = pandas.read_table(site_path, sep=r"\s+")
+                frames.append(_normalise(frame).assign(repo=str(repo), site=site, output=_stem(output)))
+    populated = [frame for frame in frames if not frame.empty]
+    if populated:
+        result = pandas.concat(populated, ignore_index=True)
+        extra_columns = [column for frame in frames for column in frame.columns if column not in result]
+        return result.reindex(columns=[*result.columns, *dict.fromkeys(extra_columns)]) if extra_columns else result
+    return frames[0] if frames else pandas.DataFrame()

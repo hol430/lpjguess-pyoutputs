@@ -1,0 +1,203 @@
+"""Shared Shiny controls and rendering for output explorers."""
+
+from collections.abc import Callable
+
+import pandas as pd
+from plotly.graph_objects import FigureWidget
+from shiny import Inputs, reactive, render, req, ui
+from shinywidgets import output_widget, render_plotly
+
+from ._explorer import PlotOptions, Result, capture, column_sets, keep_selection, plot_image
+from ._interactive import interactive_plot
+from .plot import _DIMENSIONS, _prepare_plot
+
+
+_PLOT_STYLE = """
+/* Use the page's foreground and keep grid opacity separate from stroke colour. */
+.lpjguess-interactive-plot .gridlayer path,
+.lpjguess-interactive-plot .zerolinelayer path {
+    stroke: currentColor !important;
+    stroke-opacity: 0.12 !important;
+}
+.lpjguess-interactive-plot .hoverlayer .hovertext path {
+    fill: var(--bs-body-bg, white) !important;
+    fill: contrast-color(currentColor) !important;
+    stroke: currentColor !important;
+    stroke-opacity: 0.3 !important;
+}
+.lpjguess-interactive-plot .hoverlayer .hovertext text {
+    fill: currentColor !important;
+}
+"""
+
+
+def plot_controls(default_facets: tuple[str, ...]):
+    return ui.TagList(
+        ui.h4("Plot options"),
+        ui.input_select("column_mode", "Data columns", {
+            "common": "Common columns (all if none shared)",
+            "all": "All columns",
+            "selected": "Choose columns",
+        }),
+        ui.panel_conditional(
+            "input.column_mode === 'selected'",
+            ui.input_selectize("columns", "Choose data columns", [], multiple=True),
+        ),
+        ui.input_selectize("facet", "Facet by", _DIMENSIONS, selected=list(default_facets), multiple=True),
+        ui.input_select("colour", "Colour by", _DIMENSIONS, selected="column"),
+        ui.input_select("yaxis", "Y-axis scales", {
+            "auto": "Automatic (by output count)", "shared": "Shared", "free": "Independent",
+        }),
+    )
+
+
+def explorer_tabs(*extra_tabs):
+    return ui.navset_tab(
+        ui.nav_panel(
+            "Plot",
+            ui.p("Hover for details, drag to zoom, or click a legend entry to hide or show its lines.",
+                 class_="text-body-secondary mt-3"),
+            ui.tags.style(_PLOT_STYLE),
+            ui.div(output_widget("plot"), class_="lpjguess-interactive-plot"),
+            ui.div(
+                ui.download_button("download_png", "Download PNG"),
+                ui.download_button("download_pdf", "Download PDF"),
+                ui.download_button("download_data", "Download CSV"),
+                class_="d-flex flex-wrap gap-2 mt-3",
+            ),
+        ),
+        ui.nav_panel(
+            "Data preview",
+            ui.p("First 100 plotted rows. CSV downloads include all plotted rows.",
+                 class_="text-body-secondary mt-3"),
+            ui.output_data_frame("preview"),
+        ),
+        *extra_tabs,
+        ui.nav_panel("Files", ui.output_data_frame("files")),
+        ui.nav_panel("Python code", ui.output_code("code")),
+    )
+
+
+def plot_server(input: Inputs, *,
+                load: Callable[[], Result[pd.DataFrame]],
+                file_keys: tuple[str, ...],
+                default_facets: Callable[[], tuple[str, ...]],
+                multiple_outputs: Callable[[], bool],
+                code_for: Callable[[PlotOptions], str],
+                file_prefix: str) -> None:
+    last_columns, last_dimensions = None, None
+
+    @reactive.calc
+    def choices():
+        data = load().value
+        if data is None:
+            return [], [], {}
+        common, all_columns = column_sets(data, file_keys)
+        dimensions = {key: title for key, title in _DIMENSIONS.items()
+                      if ("variable" if key == "column" else key) in data}
+        return common, all_columns, dimensions
+
+    @reactive.effect
+    def sync_plot_controls():
+        nonlocal last_columns, last_dimensions
+        common, all_columns, dimensions = choices()
+        if not all_columns:
+            return
+        with reactive.isolate():
+            if all_columns != last_columns:
+                ui.update_selectize("columns", choices=all_columns,
+                                    selected=keep_selection(input.columns() or (), all_columns, common or all_columns))
+                last_columns = all_columns
+            if dimensions != last_dimensions:
+                ui.update_selectize("facet", choices=dimensions,
+                                    selected=keep_selection(input.facet() or (), dimensions, default_facets()))
+                kept_colour = keep_selection((input.colour(),), dimensions, ("column",))
+                ui.update_select("colour", choices=dimensions, selected=kept_colour[0])
+                last_dimensions = dimensions
+
+    @reactive.calc
+    def options():
+        common, all_columns, dimensions = choices()
+        if not all_columns:
+            return Result[PlotOptions]()
+        mode = input.column_mode()
+        columns = tuple(input.columns() or ()) if mode == "selected" else tuple(
+            (common or all_columns) if mode == "common" else all_columns
+        )
+        facets, colour = tuple(input.facet() or ()), input.colour()
+        if not columns or not set(columns) <= set(all_columns):
+            return Result[PlotOptions](error="Select one or more available data columns.")
+        if not facets or not set(facets) <= dimensions.keys():
+            return Result[PlotOptions](error="Select one or more available faceting dimensions.")
+        if colour not in dimensions:
+            return Result[PlotOptions](error="Select an available colouring dimension.")
+        scale = input.yaxis()
+        return Result(PlotOptions(columns, multiple_outputs() if scale == "auto" else scale == "shared",
+                                  facets, colour))
+
+    @reactive.calc
+    def plotted_data():
+        data, selected = load().value, options().value
+        return data[data["variable"].isin(selected.columns)] if data is not None and selected is not None else None
+
+    @reactive.calc
+    def prepared():
+        data, selected = load().value, options().value
+        if data is None or selected is None:
+            return Result()
+        return capture(lambda: _prepare_plot(
+            data, selected.columns, selected.common_yaxis, selected.facets, selected.colour
+        ))
+
+    @reactive.calc
+    def interactive():
+        ready = prepared().value
+        return capture(lambda: interactive_plot(ready)) if ready is not None else Result()
+
+    @render.ui
+    def messages():
+        results = [load(), options(), prepared(), interactive()]
+        errors = list(dict.fromkeys(result.error for result in results if result.error))
+        warnings = list(dict.fromkeys(warning for result in results for warning in result.warnings))
+        return ui.TagList(*(
+            ui.div(ui.tags.ul(*(ui.tags.li(message) for message in messages), class_="mb-0"),
+                   role="alert", class_=f"alert alert-{kind}")
+            for messages, kind in ((errors, "danger"), (warnings, "warning")) if messages
+        ))
+
+    @render_plotly
+    def plot():
+        figure = interactive().value
+        if figure is not None:
+            widget = FigureWidget(figure)
+            widget._config.update(displaylogo=False, scrollZoom=True, responsive=True)
+            return widget
+
+    @render.data_frame
+    def preview():
+        data = plotted_data()
+        if data is not None:
+            return render.DataGrid(data.head(100))
+
+    @render.code
+    def code():
+        selected = options().value
+        return code_for(selected) if selected is not None else ""
+
+    @render.download_button(filename=f"{file_prefix}-data.csv")
+    def download_data():
+        data = plotted_data()
+        req(data is not None)
+        yield data.to_csv(index=False)
+
+    @render.download_button(filename=f"{file_prefix}-plot.png")
+    def download_png():
+        ready = prepared().value
+        req(ready is not None)
+        yield plot_image(ready, "png")
+
+    @render.download_button(filename=f"{file_prefix}-plot.pdf")
+    def download_pdf():
+        ready = prepared().value
+        req(ready is not None)
+        yield plot_image(ready, "pdf")

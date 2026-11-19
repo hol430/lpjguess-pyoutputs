@@ -20,7 +20,11 @@ classifiers = [
 
 dependencies = [
     "pandas",
-    "plotnine"
+    "plotnine",
+    "shiny>=1.8",
+    "shinywidgets>=0.8",
+    "plotly>=6",
+    "anywidget",
 ]
 
 [project.urls]
@@ -32,10 +36,20 @@ Changelog = "https://github.com/hol430/lpjguess-output-python/blob/master/CHANGE
 [tool.setuptools]
 include-package-data = false
 package-dir = {"" = "src"}
-py-modules = ["read", "plot"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["lpjguess.output", "lpjguess.output.*"]
+
+[tool.setuptools.package-data]
+"lpjguess.output" = ["output_metadata.json"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
 
 [tool.setuptools_scm]
 root = "."
