@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import pandas as pd
 
 from ._explorer import PlotOptions, Result, SelectedData, capture, keep_selection, output_choices
-from ._inventory import OutputFile, scan_outputs
+from ._inventory import OutputFile, format_file_size, scan_outputs
 from .read import RepoPath, _nonnegative, _ozflux_dir, _STALE_THRESHOLD, _validate_repos, read_dave
 
 if TYPE_CHECKING:
@@ -60,8 +60,11 @@ class _Snapshot:
 
     def table(self) -> pd.DataFrame:
         return pd.DataFrame(
-            [(repo, site, file.output, file.size, datetime.fromtimestamp(file.mtime_ns / 1e9), file.status)
-             for repo, site, file in self.files],
+            [
+                (repo, site, file.output, format_file_size(file.size),
+                 datetime.fromtimestamp(file.mtime_ns / 1e9), file.status)
+                for repo, site, file in self.files
+            ],
             columns=["repo", "site", "output", "size", "modified", "status"],
         )
 

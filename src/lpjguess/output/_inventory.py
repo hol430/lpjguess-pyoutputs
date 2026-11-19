@@ -18,6 +18,18 @@ class OutputFile:
         return self.path.stem
 
 
+def format_file_size(size: int) -> str:
+    """Format a byte count using units that scale by 1024."""
+    units = ("B", "KB", "MB", "GB", "TB", "PB", "EB")
+    unit = 0
+    scale = 1
+    while unit < len(units) - 1 and size >= scale * 1024:
+        unit += 1
+        scale *= 1024
+    amount = f"{size / scale:.1f}".removesuffix(".0")
+    return f"{amount} {units[unit]}"
+
+
 def scan_outputs(directory: Path, stale_threshold_secs: float) -> tuple[OutputFile, ...]:
     records = []
     try:
