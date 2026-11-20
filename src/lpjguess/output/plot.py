@@ -14,20 +14,33 @@ _DIMENSIONS = {
     "patch": "Patch", "stand": "Stand", "pft": "PFT", "indiv": "Individual",
     "layer": "Layer", "Lon": "Longitude", "Lat": "Latitude",
 }
+_RUNNER_DIMENSIONS = {
+    "instruction_file": "Instruction file", "simulation": "Simulation", "run_id": "Run",
+    **{name: title for name, title in _DIMENSIONS.items() if name not in ("repo", "site")},
+}
 _SERIES_COLUMNS = (
-    "repo", "site", "output", "variable", "Lon", "Lat", "stand", "patch", "pft", "indiv", "layer",
+    "run_id", "repo", "site", "output", "variable", "Lon", "Lat", "stand", "patch", "pft", "indiv", "layer",
 )
 
 
-def _resolve_dimension(name: str, option: str, available: pd.Index) -> str:
+def _plot_dimensions(data: pd.DataFrame, *, runner: bool = False) -> dict[str, str]:
+    titles = _RUNNER_DIMENSIONS if runner else _DIMENSIONS
+    dimensions = {name: title for name, title in titles.items()
+                  if ("variable" if name == "column" else name) in data}
+    if runner:
+        dimensions.update({column: column.removeprefix("param:") for column in data if column.startswith("param:")})
+    return dimensions
+
+
+def _resolve_dimension(name: str, option: str, available: pd.Index, dimensions: Mapping[str, str]) -> str:
     if not isinstance(name, str):
         raise ValueError(f"{option} must specify a dimension name")
     if name == "variable":
         name = "column"
-    if name not in _DIMENSIONS:
-        matches = [dimension for dimension in _DIMENSIONS if name and dimension.startswith(name)]
+    if name not in dimensions:
+        matches = [dimension for dimension in dimensions if name and dimension.startswith(name)]
         if len(matches) != 1:
-            raise ValueError(f"Invalid {option} value {name!r}. Choose from: {', '.join(_DIMENSIONS)}")
+            raise ValueError(f"Invalid {option} value {name!r}. Choose from: {', '.join(dimensions)}")
         name = matches[0]
     column = "variable" if name == "column" else name
     if column not in available:
@@ -59,31 +72,31 @@ class _PreparedPlot:
     colour: str
     common_yaxis: bool
     labels: PlotLabels
-
-    @property
-    def colour_title(self) -> str:
-        return _DIMENSIONS["column" if self.colour == "variable" else self.colour]
+    colour_title: str
 
 
 def _prepare_plot(data: pd.DataFrame, columns: str | Sequence[str] | None, common_yaxis: bool,
                   facet_by: str | Sequence[str], colour_by: str,
-                  metadata: Mapping[str, OutputMetadata] | None = None) -> _PreparedPlot:
+                  metadata: Mapping[str, OutputMetadata] | None = None, *,
+                  dimensions: Mapping[str, str] = _DIMENSIONS) -> _PreparedPlot:
     if data.empty:
         raise ValueError("No output data to plot")
 
     columns = _select_columns(data, columns)
     facet_names = [facet_by] if isinstance(facet_by, str) else facet_by
     facets = list(dict.fromkeys(
-        _resolve_dimension(name, "facet_by", data.columns) for name in facet_names
+        _resolve_dimension(name, "facet_by", data.columns, dimensions) for name in facet_names
     ))
-    colour = _resolve_dimension(colour_by, "colour_by", data.columns)
+    colour = _resolve_dimension(colour_by, "colour_by", data.columns, dimensions)
     soil_labels = _soil_labels(data) if "layer" in (*facets, colour) else {}
 
     data = data[data["variable"].isin(columns)].copy()
     series = [column for column in _SERIES_COLUMNS if column in data]
     data["_plot_series"] = data.groupby(series, sort=False, dropna=False, observed=True).ngroup()
     data["_plot_colour"] = data[colour].astype("category")
-    return _PreparedPlot(data, facets, colour, common_yaxis, PlotLabels(data, facets, colour, soil_labels, metadata))
+    colour_title = dimensions["column" if colour == "variable" else colour]
+    return _PreparedPlot(data, facets, colour, common_yaxis, PlotLabels(data, facets, colour, soil_labels, metadata),
+                         colour_title)
 
 
 def _static_plot(plot: _PreparedPlot) -> ggplot:

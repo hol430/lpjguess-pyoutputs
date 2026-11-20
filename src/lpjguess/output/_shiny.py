@@ -1,6 +1,6 @@
 """Shared Shiny controls and rendering for output explorers."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 import pandas as pd
 from plotly.graph_objects import FigureWidget
@@ -9,7 +9,8 @@ from shinywidgets import output_widget, render_plotly
 
 from ._explorer import PlotOptions, Result, capture, column_sets, keep_selection, plot_image
 from ._interactive import interactive_plot
-from .plot import _DIMENSIONS, _prepare_plot
+from ._inventory import format_file_size
+from .plot import _DIMENSIONS, _plot_dimensions, _prepare_plot
 
 
 _PLOT_STYLE = """
@@ -30,8 +31,55 @@ _PLOT_STYLE = """
 }
 """
 
+_FILES_STYLE = """
+.lpjguess-files .shiny-data-grid {
+    scrollbar-gutter: stable;
+}
+.lpjguess-files table {
+    /* Keep virtualized rows from resizing the columns as they come into view. */
+    table-layout: fixed;
+}
+.lpjguess-files th:nth-last-child(3),
+.lpjguess-files th:last-child {
+    width: 6rem !important; /* Size and status */
+}
+.lpjguess-files th:nth-last-child(2) {
+    width: 9.5rem !important; /* Modified */
+}
+/* Reserve space for the repo path in DAVE and the file path in runner. */
+.lpjguess-files th:first-child:nth-last-child(6),
+.lpjguess-files th:nth-child(5):nth-last-child(4) {
+    width: 22rem !important;
+}
+.lpjguess-files td:not(.lpjguess-file-size) {
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+.lpjguess-file-size {
+    font-size: 0 !important;
+    white-space: nowrap;
+}
+.lpjguess-file-size::after {
+    content: var(--lpjguess-size-label);
+    content: var(--lpjguess-size-label) / " bytes";
+    font-size: 1rem;
+}
+"""
 
-def plot_controls(default_facets: tuple[str, ...]):
+
+def file_grid(data: pd.DataFrame) -> render.DataGrid:
+    # The grid sorts the original numeric column. Styles change its display only.
+    return render.DataGrid(data, width="100%", styles=[
+        {
+            "rows": row, "cols": "size", "class": "lpjguess-file-size",
+            "style": {"--lpjguess-size-label": f'"{format_file_size(size)}"'},
+        }
+        for row, size in enumerate(data["size"])
+    ])
+
+
+def plot_controls(default_facets: tuple[str, ...], default_colour: str = "column",
+                  dimensions: Mapping[str, str] = _DIMENSIONS):
     return ui.TagList(
         ui.h4("Plot options"),
         ui.input_select("column_mode", "Data columns", {
@@ -43,8 +91,8 @@ def plot_controls(default_facets: tuple[str, ...]):
             "input.column_mode === 'selected'",
             ui.input_selectize("columns", "Choose data columns", [], multiple=True),
         ),
-        ui.input_selectize("facet", "Facet by", _DIMENSIONS, selected=list(default_facets), multiple=True),
-        ui.input_select("colour", "Colour by", _DIMENSIONS, selected="column"),
+        ui.input_selectize("facet", "Facet by", dict(dimensions), selected=list(default_facets), multiple=True),
+        ui.input_select("colour", "Colour by", dict(dimensions), selected=default_colour),
         ui.input_select("yaxis", "Y-axis scales", {
             "auto": "Automatic (by output count)", "shared": "Shared", "free": "Independent",
         }),
@@ -73,7 +121,8 @@ def explorer_tabs(*extra_tabs):
             ui.output_data_frame("preview"),
         ),
         *extra_tabs,
-        ui.nav_panel("Files", ui.output_data_frame("files")),
+        ui.nav_panel("Files", ui.tags.style(_FILES_STYLE),
+                     ui.div(ui.output_data_frame("files"), class_="lpjguess-files")),
         ui.nav_panel("Python code", ui.output_code("code")),
     )
 
@@ -84,7 +133,9 @@ def plot_server(input: Inputs, *,
                 default_facets: Callable[[], tuple[str, ...]],
                 multiple_outputs: Callable[[], bool],
                 code_for: Callable[[PlotOptions], str],
-                file_prefix: str) -> None:
+                file_prefix: str,
+                default_colour: str = "column",
+                dimensions_for: Callable[[pd.DataFrame], dict[str, str]] = _plot_dimensions) -> None:
     last_columns, last_dimensions = None, None
 
     @reactive.calc
@@ -93,9 +144,7 @@ def plot_server(input: Inputs, *,
         if data is None:
             return [], [], {}
         common, all_columns = column_sets(data, file_keys)
-        dimensions = {key: title for key, title in _DIMENSIONS.items()
-                      if ("variable" if key == "column" else key) in data}
-        return common, all_columns, dimensions
+        return common, all_columns, dimensions_for(data)
 
     @reactive.effect
     def sync_plot_controls():
@@ -109,10 +158,12 @@ def plot_server(input: Inputs, *,
                                     selected=keep_selection(input.columns() or (), all_columns, common or all_columns))
                 last_columns = all_columns
             if dimensions != last_dimensions:
-                ui.update_selectize("facet", choices=dimensions,
+                titles = {key: f"Parameter: {title}" if key.startswith("param:") else title
+                          for key, title in dimensions.items()}
+                ui.update_selectize("facet", choices=titles,
                                     selected=keep_selection(input.facet() or (), dimensions, default_facets()))
-                kept_colour = keep_selection((input.colour(),), dimensions, ("column",))
-                ui.update_select("colour", choices=dimensions, selected=kept_colour[0])
+                kept_colour = keep_selection((input.colour(),), dimensions, (default_colour, "column"))
+                ui.update_select("colour", choices=titles, selected=kept_colour[0])
                 last_dimensions = dimensions
 
     @reactive.calc
@@ -146,7 +197,8 @@ def plot_server(input: Inputs, *,
         if data is None or selected is None:
             return Result()
         return capture(lambda: _prepare_plot(
-            data, selected.columns, selected.common_yaxis, selected.facets, selected.colour
+            data, selected.columns, selected.common_yaxis, selected.facets, selected.colour,
+            dimensions=choices()[2],
         ))
 
     @reactive.calc

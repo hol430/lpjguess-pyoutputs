@@ -28,8 +28,9 @@ def _hover_text(data: pd.DataFrame, plot: _PreparedPlot) -> list[str]:
         pair = row["output"], row["variable"]
         row["variable"] = plot.labels.pair_labels.get(pair, row["variable"])
         text.append("<br>".join(
-            f"{escape(_HOVER_FIELDS.get(column, column.removeprefix('param:')))}: {escape(str(value))}"
-            for column, value in row.items() if not pd.isna(value)
+            f"{escape(_HOVER_FIELDS.get(column, column.removeprefix('param:')))}: "
+            f"{escape('Not overridden' if pd.isna(value) else str(value))}"
+            for column, value in row.items() if not pd.isna(value) or column.startswith("param:")
         ))
     return text
 
@@ -65,7 +66,7 @@ def interactive_plot(plot: _PreparedPlot) -> go.Figure:
             value = series["_plot_colour"].iloc[0]
             missing = pd.isna(value)
             group = "missing" if missing else str(colours.cat.categories.get_loc(value))
-            label = "NA" if missing else plot.labels.label(plot.colour, str(value))
+            label = plot.labels.label(plot.colour, None if missing else str(value))
             # The widget serializer can turn datetime64[ns] arrays into integers.
             dates = [date.isoformat() if pd.notna(date) else None for date in series["Date"]]
             fig.add_trace(go.Scatter(

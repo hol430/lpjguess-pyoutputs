@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import pandas as pd
 
 from ._explorer import PlotOptions, Result, SelectedData, capture, keep_selection, output_choices
-from ._inventory import OutputFile, format_file_size, scan_outputs
+from ._inventory import OutputFile, scan_outputs
 from .read import RepoPath, _nonnegative, _ozflux_dir, _STALE_THRESHOLD, _validate_repos, read_dave
 
 if TYPE_CHECKING:
@@ -61,7 +61,7 @@ class _Snapshot:
     def table(self) -> pd.DataFrame:
         return pd.DataFrame(
             [
-                (repo, site, file.output, format_file_size(file.size),
+                (repo, site, file.output, file.size,
                  datetime.fromtimestamp(file.mtime_ns / 1e9), file.status)
                 for repo, site, file in self.files
             ],
@@ -119,7 +119,7 @@ def dave_shiny(
 
     from shiny import App, reactive, render, ui
 
-    from ._shiny import explorer_tabs, plot_controls, plot_server
+    from ._shiny import explorer_tabs, file_grid, plot_controls, plot_server
 
     def default_facets(sources: Sequence[str]) -> tuple[str, ...]:
         return ("repo", "site", "output") if len(sources) > 1 else ("site", "output")
@@ -250,7 +250,7 @@ def dave_shiny(
 
         @render.data_frame
         def files():
-            return render.DataGrid(snapshot.get().table())
+            return file_grid(snapshot.get().table())
 
         def code_for(options: PlotOptions) -> str:
             chosen = selection()

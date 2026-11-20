@@ -163,9 +163,11 @@ class PlotLabels(labeller):
             if len(repos) > 1 and len(set(basenames.values())) == len(repos):
                 self.maps["repo"] = basenames
 
-    def label(self, dimension: str, value: str) -> str:
+    def label(self, dimension: str, value: str | None) -> str:
+        if value is None:
+            return "Not overridden" if dimension.startswith("param:") else "NA"
         if value in ("nan", "<NA>", "None"):
-            return value
+            return "Not overridden" if dimension.startswith("param:") else value
         values = self.maps.get(dimension, {})
         if value in values:
             return values[value]
