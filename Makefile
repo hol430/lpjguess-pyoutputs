@@ -10,3 +10,6 @@ wheel: clean
 
 install: wheel
 	pip install --force-reinstall $(DIST_DIR)/*.whl
+
+test:
+	python3 -m pytest
