@@ -13,6 +13,8 @@ import pandas as pd
 
 from ._explorer import PlotOptions, Result, SelectedData, capture, keep_selection, output_choices
 from ._inventory import OutputFile, scan_outputs
+from .metadata import OutputMetadata
+from .observations import ObservationRegistry, _model_rows
 from .read import RepoPath, _nonnegative, _ozflux_dir, _STALE_THRESHOLD, _validate_repos, read_dave
 
 if TYPE_CHECKING:
@@ -81,15 +83,20 @@ def _scan(repos: tuple[str, ...], sites: tuple[str, ...], threshold: float) -> _
     return _Snapshot(repos, sites, tuple(records), tuple(sorted(shared or ())))
 
 
-def _read_selection(snapshot: _Snapshot, outputs: tuple[str, ...], threshold: float) -> pd.DataFrame:
-    data = read_dave(snapshot.repos, outputs, snapshot.sites, stale_threshold_secs=threshold)
+def _read_selection(snapshot: _Snapshot, outputs: tuple[str, ...], threshold: float, *,
+                    observations: ObservationRegistry | None = None,
+                    metadata: Mapping[str, OutputMetadata] | None = None) -> pd.DataFrame:
+    data = read_dave(snapshot.repos, outputs, snapshot.sites, stale_threshold_secs=threshold,
+                     observations=observations, metadata=metadata)
+    model = _model_rows(data)
     expected = len(snapshot.repos) * len(snapshot.sites) * len(outputs)
-    if data.empty or len(data[list(_FILE_KEYS)].drop_duplicates()) != expected:
+    if model.empty or len(model[list(_FILE_KEYS)].drop_duplicates()) != expected:
         raise ValueError("One or more selected output files contain no data rows.")
     return data
 
 
-def _plot_code(snapshot: _Snapshot, outputs: tuple[str, ...], options: PlotOptions, threshold: float) -> str:
+def _plot_code(snapshot: _Snapshot, outputs: tuple[str, ...], options: PlotOptions, threshold: float, *,
+               uses_observations: bool = False, uses_metadata: bool = False) -> str:
     args = {
         "repos": list(snapshot.repos), "outputs": list(outputs), "sites": list(snapshot.sites),
         "columns": list(options.columns), "common_yaxis": options.common_yaxis,
@@ -97,7 +104,14 @@ def _plot_code(snapshot: _Snapshot, outputs: tuple[str, ...], options: PlotOptio
         "stale_threshold_secs": threshold,
     }
     arguments = "\n".join(f"    {name}={value!r}," for name, value in args.items())
-    return f"from lpjguess.output import plot_dave\n\nplot = plot_dave(\n{arguments}\n)\nplot.show()"
+    setup = "from lpjguess.output import plot_dave\n\n"
+    if uses_observations:
+        setup += "# Use the ObservationRegistry passed to dave_shiny as `observations`.\n"
+        arguments += "\n    observations=observations,"
+    if uses_metadata:
+        setup += "# Use the output metadata passed to dave_shiny as `metadata`.\n"
+        arguments += "\n    metadata=metadata,"
+    return f"{setup}plot = plot_dave(\n{arguments}\n)\nplot.show()"
 
 
 def dave_shiny(
@@ -105,6 +119,8 @@ def dave_shiny(
     *,
     stale_threshold_secs: float = _STALE_THRESHOLD,
     refresh_interval: float = 5000,
+    observations: ObservationRegistry | None = None,
+    metadata: Mapping[str, OutputMetadata] | None = None,
 ) -> App:
     """Create a local Shiny app for exploring DAVE repository outputs.
 
@@ -112,6 +128,7 @@ def dave_shiny(
     `stale_threshold_secs` is the allowed age relative to the newest output
     in each site. `refresh_interval` is in milliseconds. Set it to zero to
     check files only when selections change or Refresh files is clicked.
+    Pass `observations` to include registered measurements in plots and downloads.
     """
     _nonnegative(stale_threshold_secs, "stale_threshold_secs")
     _nonnegative(refresh_interval, "refresh_interval")
@@ -226,8 +243,10 @@ def dave_shiny(
                 return Result()
             current, outputs = chosen
             files = tuple(file for _, _, file in current.files if file.output in outputs)
-            key = current.repos, current.sites, outputs, files
-            return cache.read(key, lambda: _read_selection(current, outputs, stale_threshold_secs))
+            refresh = input.refresh() if observations is not None else None
+            key = current.repos, current.sites, outputs, files, refresh
+            return cache.read(key, lambda: _read_selection(current, outputs, stale_threshold_secs,
+                                                           observations=observations, metadata=metadata))
 
         @render.ui
         def availability():
@@ -254,11 +273,12 @@ def dave_shiny(
 
         def code_for(options: PlotOptions) -> str:
             chosen = selection()
-            return _plot_code(*chosen, options, stale_threshold_secs) if chosen is not None else ""
+            return (_plot_code(*chosen, options, stale_threshold_secs, uses_observations=observations is not None,
+                               uses_metadata=metadata is not None) if chosen is not None else "")
 
         plot_server(input, load=load, file_keys=_FILE_KEYS,
                     default_facets=lambda: default_facets(selected_repos()),
                     multiple_outputs=lambda: len(input.outputs() or ()) > 1,
-                    code_for=code_for, file_prefix="dave")
+                    code_for=code_for, file_prefix="dave", metadata=metadata)
 
     return App(app_ui, server)

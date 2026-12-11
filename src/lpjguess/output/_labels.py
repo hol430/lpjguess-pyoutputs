@@ -12,7 +12,7 @@ from warnings import warn
 import pandas as pd
 from plotnine import labeller
 
-from .metadata import OutputMetadata, _output_id, _soil_layer_number, get_output_metadata
+from .metadata import OutputMetadata, _metadata_for, _soil_layer_number
 
 if TYPE_CHECKING:
     from plotnine.iapi import strip_label_details
@@ -47,12 +47,7 @@ def _metadata_labels(data: pd.DataFrame, facets: list[str], colour: str,
                      overrides: Mapping[str, OutputMetadata] | None) -> tuple[
                          dict[str, dict[str, str]], dict[str, str], dict[tuple[str, str], str]
                      ]:
-    custom = {_output_id(key): value for key, value in (overrides or {}).items()}
-    outputs = data["output"].unique()
-    metadata = {
-        output: custom.get(_output_id(output)) or get_output_metadata(output)
-        for output in outputs
-    }
+    metadata = _metadata_for(data["output"].unique(), overrides)
     _warn_if([output for output, entry in metadata.items() if entry is None],
              "No metadata found for outputs", "using raw names")
 

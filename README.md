@@ -61,6 +61,61 @@ are named `param:<parameter_name>`, where `<parameter_name>` is the name of the
 parameter in the runner's parameter file. For example, the parameter
 `pft:MRS:sla` will be represented in the DataFrame as `param:pft:MRS:sla`.
 
+## Comparing with observations
+
+Create an `ObservationRegistry` for your measurements and bind each source to
+the model output and column it can be compared with. Supply a DataFrame or a
+function that reads your dataset and returns `site`, `Date`, and `value`
+columns.
+
+```python
+import pandas as pd
+from lpjguess.output import ObservationRegistry, dave_shiny, plot_dave, read_dave
+
+
+def load_modis_lai():
+    return pd.read_csv(
+        "/path/to/datasets/OzFlux-sites-LAI-MYD15A2H-006-results.csv.gz",
+        usecols=["site", "date", "lai"],
+        parse_dates=["date"],
+    ).rename(columns={"date": "Date", "lai": "value"})
+
+
+observations = ObservationRegistry()
+observations.register(
+    "modis-lai", label="MODIS LAI (8-day)", quantity="lai",
+    temporal_resolution="8-day", units="m2/m2", data=load_modis_lai,
+)
+observations.bind("modis-lai", output="dlai", column="Total", reference=True)
+
+repo = "/path/to/dave"
+data = read_dave(repo, "dlai", "CumberlandPlain", observations=observations)
+plot_dave(repo, "dlai", "CumberlandPlain", columns="Total", observations=observations).show()
+app = dave_shiny(repo, observations=observations)
+```
+
+Declare `daily`, `monthly`, or `annual` for measurements on those calendar
+periods. Dates are aligned to midnight, the first day of the month, or the last
+day of the year, respectively. Use `reference=True` for a product with a
+different sampling resolution, as in the MODIS example. For month columns
+(`Jan` through `Dec`), bind the `monthly` series and use `columns="monthly"`
+when plotting. Prepare any required unit conversions or temporal aggregation
+in the adapter. Matching uses the model column's declared units and logs a
+warning if they are missing or differ from the observation units. Supply
+`metadata=` to describe custom outputs or override their metadata.
+
+When a registry is supplied, `source_kind` identifies model and observation
+rows. Observation rows include `observation_id`, `observation_label`, `quantity`,
+`temporal_resolution`, and `units`. Each observation appears once per bound
+series even when multiple runs are shown. Plots show labelled markers in the
+corresponding panels. Shiny includes observations in the plot and CSV export
+and shows the same warnings in the browser. **Refresh files** also reruns the
+observation readers.
+
+For `read_runner`, `plot_runner`, and `runner_shiny`, also supply
+`site_map={"CumberlandPlain": "CumberlandPlain"}` to map single-gridcell
+instruction file names from `list_runner_jobs()` to observation site names.
+
 ## Explore repository outputs in Shiny
 
 The `dave_shiny()` and `runner_shiny()` functions launch a Shiny app which

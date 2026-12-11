@@ -10,6 +10,8 @@ from shinywidgets import output_widget, render_plotly
 from ._explorer import PlotOptions, Result, capture, column_sets, keep_selection, plot_image
 from ._interactive import interactive_plot
 from ._inventory import format_file_size
+from .metadata import OutputMetadata
+from .observations import _model_rows, _OBSERVATION_MESSAGES
 from .plot import _DIMENSIONS, _plot_dimensions, _prepare_plot
 
 
@@ -135,7 +137,8 @@ def plot_server(input: Inputs, *,
                 code_for: Callable[[PlotOptions], str],
                 file_prefix: str,
                 default_colour: str = "column",
-                dimensions_for: Callable[[pd.DataFrame], dict[str, str]] = _plot_dimensions) -> None:
+                dimensions_for: Callable[[pd.DataFrame], dict[str, str]] = _plot_dimensions,
+                metadata: Mapping[str, OutputMetadata] | None = None) -> None:
     last_columns, last_dimensions = None, None
 
     @reactive.calc
@@ -143,8 +146,9 @@ def plot_server(input: Inputs, *,
         data = load().value
         if data is None:
             return [], [], {}
-        common, all_columns = column_sets(data, file_keys)
-        return common, all_columns, dimensions_for(data)
+        model = _model_rows(data)
+        common, all_columns = column_sets(model, file_keys)
+        return common, all_columns, dimensions_for(model)
 
     @reactive.effect
     def sync_plot_controls():
@@ -198,7 +202,7 @@ def plot_server(input: Inputs, *,
             return Result()
         return capture(lambda: _prepare_plot(
             data, selected.columns, selected.common_yaxis, selected.facets, selected.colour,
-            dimensions=choices()[2],
+            metadata, dimensions=choices()[2],
         ))
 
     @reactive.calc
@@ -208,11 +212,14 @@ def plot_server(input: Inputs, *,
 
     @render.ui
     def messages():
-        results = [load(), options(), prepared(), interactive()]
+        loaded = load()
+        results = [loaded, options(), prepared(), interactive()]
         errors = list(dict.fromkeys(result.error for result in results if result.error))
-        warnings = list(dict.fromkeys(warning for result in results for warning in result.warnings))
+        warnings = [warning for result in results for warning in result.warnings]
+        if loaded.value is not None:
+            warnings.extend(loaded.value.attrs.get(_OBSERVATION_MESSAGES, ()))
         return ui.TagList(*(
-            ui.div(ui.tags.ul(*(ui.tags.li(message) for message in messages), class_="mb-0"),
+            ui.div(ui.tags.ul(*(ui.tags.li(message) for message in dict.fromkeys(messages)), class_="mb-0"),
                    role="alert", class_=f"alert alert-{kind}")
             for messages, kind in ((errors, "danger"), (warnings, "warning")) if messages
         ))

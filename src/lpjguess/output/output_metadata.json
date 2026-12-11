@@ -43,7 +43,7 @@
   {"id":"file_dave_aco2","name":"CO2","description":"Atmospheric CO2 Concentration","units":"ppm","aggregation_level":"patch","temporal_resolution":"annual","column_units":{"co2":"ppm"}},
   {"id":"file_dave_acoarse_woody_debris","name":"CWD","description":"Coarse Woody Debris","units":"gC/m2","aggregation_level":"patch","temporal_resolution":"annual","column_units":{"LitterHeart":"gC/m2","som":"gC/m2","k_tun_litter":"gC/m2"}},
   {"id":"file_dave_acpool","name":"C Pools","description":"Carbon Pools","units":"kgC/m2","aggregation_level":"patch","temporal_resolution":"annual","column_units":{"VegC":"kgC/m2","StandingC":"kgC/m2","LittC":"kgC/m2","SoilfC":"kgC/m2","SoilsC":"kgC/m2","LitterC":"kgC/m2","SoilC":"kgC/m2","HarvSlowC":"kgC/m2","total":"kgC/m2"}},
-  {"id":"file_dave_acue","name":"Acue","description":"Acue","units":"","aggregation_level":"patch","temporal_resolution":"annual"},
+  {"id":"file_dave_acue","name":"CUE","description":"Carbon Use Efficiency","units":"","aggregation_level":"patch","temporal_resolution":"annual"},
   {"id":"file_dave_adensity","name":"Density","description":"Density of individuals over patch","units":"/m2","aggregation_level":"patch","temporal_resolution":"annual"},
   {"id":"file_dave_aet","name":"ET","description":"Evaporation and Transpiration","units":"mm","aggregation_level":"patch","temporal_resolution":"daily","column_units":{"evap":"mm","transp":"mm","total":"mm"}},
   {"id":"file_dave_afpc","name":"FPC","description":"Foliage Projective Cover","units":"0-1","aggregation_level":"patch","temporal_resolution":"annual"},

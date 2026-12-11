@@ -17,13 +17,13 @@ from ._explorer import column_sets
 from ._inventory import OutputFile, scan_outputs
 from ._runner_catalog import RunnerSource, _basename, _catalog, _Catalog, _local_path, _Run, list_runner_jobs
 from .metadata import OutputMetadata
+from .observations import ObservationRegistry, _append_observations, _model_rows
 from .plot import _plot_dimensions, _prepare_plot, _static_plot
-from .read import RepoPath, _dimensions, _normalise, _STALE_THRESHOLD, _stem
+from .read import RepoPath, _long_output, _STALE_THRESHOLD, _stem
 
 _RUNNER_FACETS = ("instruction_file", "output", "column")
 _RUNNER_COLOUR = "simulation"
 _FILE_KEYS = ("run_id", "output_path")
-_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _INS_OUTPUT = re.compile(r'^\s*(outputdirectory|file_[a-zA-Z0-9_]+)\s+"([^"]+)"')
 
 ParameterValue = str | int | float | bool | None
@@ -197,22 +197,10 @@ def _select_files(files: Sequence[_RunnerFile], catalog: _Catalog, outputs: Sequ
     return tuple(dict.fromkeys(selected))
 
 
-def _long_output(data: pd.DataFrame) -> pd.DataFrame:
-    if "Year" not in data or "Day" in data or not all(month in data for month in _MONTHS):
-        return _normalise(data)
-    identity = _dimensions(data)
-    monthly = data.melt(id_vars=identity, value_vars=list(_MONTHS), var_name="_month", value_name="value")
-    month_number = monthly.pop("_month").map({month: f"{i:02}-01" for i, month in enumerate(_MONTHS, 1)})
-    dates = pd.to_datetime(monthly.pop("Year").astype(str) + "-" + month_number, format="%Y-%m-%d")
-    monthly = monthly.assign(Date=dates, variable="monthly")
-    extra = [column for column in data if column not in identity and column not in _MONTHS]
-    if extra:
-        annual = _normalise(data[[*identity, *extra]])
-        monthly = pd.concat([monthly, annual], ignore_index=True)
-    return monthly
-
-
-def _read_files(files: Sequence[_RunnerFile], parameters: Sequence[str]) -> pd.DataFrame:
+def _read_files(files: Sequence[_RunnerFile], parameters: Sequence[str], *,
+                observations: ObservationRegistry | None = None,
+                site_map: Mapping[str, str] | None = None,
+                metadata: Mapping[str, OutputMetadata] | None = None) -> pd.DataFrame:
     tables = []
     for entry in files:
         path, run = entry.file.path, entry.run
@@ -232,7 +220,21 @@ def _read_files(files: Sequence[_RunnerFile], parameters: Sequence[str]) -> pd.D
             base_ins=run.base_ins, ins_file=str(run.ins_file), simulation_key=run.key,
             output=entry.output, output_file=path.name, output_path=str(path), **columns,
         ))
-    return pd.concat(tables, ignore_index=True)
+    result = pd.concat(tables, ignore_index=True)
+    if observations is None:
+        return result
+    if not isinstance(site_map, Mapping):
+        raise ValueError("Runner observations require site_map mapping instruction file names to site names")
+    _names(tuple(site_map), "site_map keys")
+    _names(tuple(site_map.values()), "site_map values")
+    result["site"] = result["instruction_file"].map(dict(site_map))
+    if {"Lon", "Lat"} <= set(result):
+        cells = result.loc[result["site"].notna(), ["run_id", "instruction_file", "Lon", "Lat"]]
+        cells = cells.dropna(subset=["Lon", "Lat"]).drop_duplicates()
+        multiple = cells.loc[cells["run_id"].duplicated(keep=False), "instruction_file"].unique()
+        if len(multiple):
+            raise ValueError(f"site_map requires single-gridcell runner jobs: {', '.join(multiple)}")
+    return _append_observations(result, observations, metadata)
 
 
 def read_runner(
@@ -244,6 +246,9 @@ def read_runner(
     *,
     stale_threshold_secs: float = _STALE_THRESHOLD,
     missing: str = "error",
+    observations: ObservationRegistry | None = None,
+    site_map: Mapping[str, str] | None = None,
+    metadata: Mapping[str, OutputMetadata] | None = None,
 ) -> pd.DataFrame:
     """Read long-form measurements and job metadata from completed runner jobs.
 
@@ -251,6 +256,8 @@ def read_runner(
     parameter name such as `pft:MRS:sla` to filter overrides. Use `None` to
     select jobs without that override. Freshness is assessed within each job.
     Set `missing` to "warn" or "ignore" to read only available files.
+    When supplying `observations`, use `site_map` to map single-gridcell
+    instruction file names to observation site names.
     """
     _check_threshold(stale_threshold_secs)
     if missing not in ("error", "warn", "ignore"):
@@ -260,7 +267,7 @@ def read_runner(
     if not catalog.runs:
         raise ValueError("No runner simulations selected.")
     selected = _select_files(_inventory(catalog, stale_threshold_secs), catalog, outputs, missing)
-    return _read_files(selected, catalog.parameters)
+    return _read_files(selected, catalog.parameters, observations=observations, site_map=site_map, metadata=metadata)
 
 
 def plot_runner(
@@ -277,13 +284,16 @@ def plot_runner(
     stale_threshold_secs: float = _STALE_THRESHOLD,
     missing: str = "error",
     metadata: Mapping[str, OutputMetadata] | None = None,
+    observations: ObservationRegistry | None = None,
+    site_map: Mapping[str, str] | None = None,
 ) -> ggplot:
     """Compare runner time series, optionally faceting or colouring by parameter overrides."""
     selected = _output_names(outputs)
     data = read_runner(source, selected, simulations, instruction_files, parameters,
-                       stale_threshold_secs=stale_threshold_secs, missing=missing)
+                       stale_threshold_secs=stale_threshold_secs, missing=missing, metadata=metadata,
+                       observations=observations, site_map=site_map)
     if columns is None or (not isinstance(columns, str) and not len(columns)):
-        columns, _ = column_sets(data, _FILE_KEYS)
+        columns, _ = column_sets(_model_rows(data), _FILE_KEYS)
         if not columns:
             raise ValueError("No data columns are shared by every selected runner output. Provide columns explicitly.")
     shared_scale = len(selected) > 1 if common_yaxis is None else common_yaxis

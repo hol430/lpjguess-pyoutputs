@@ -17,18 +17,24 @@ _HOVER_FIELDS = {
     "layer": "Soil layer (file index)", "simulation": "Simulation",
     "instruction_file": "Instruction file", "run_id": "Run",
 }
+_OBSERVATION_HOVER_FIELDS = {
+    **{column: _HOVER_FIELDS[column] for column in ("Date", "site", "output", "variable", "value")},
+    "observation_label": "Observation", "units": "Units", "temporal_resolution": "Temporal resolution",
+}
 
 
-def _hover_text(data: pd.DataFrame, plot: _PreparedPlot) -> list[str]:
-    columns = [column for column in _HOVER_FIELDS if column in data]
-    columns += [column for column in data if column.startswith("param:")]
+def _hover_text(data: pd.DataFrame, plot: _PreparedPlot, *, observation: bool = False) -> list[str]:
+    fields = _OBSERVATION_HOVER_FIELDS if observation else _HOVER_FIELDS
+    columns = [column for column in fields if column in data]
+    if not observation:
+        columns += [column for column in data if column.startswith("param:")]
     text = []
     for values in data[columns].itertuples(index=False, name=None):
         row = dict(zip(columns, values))
         pair = row["output"], row["variable"]
         row["variable"] = plot.labels.pair_labels.get(pair, row["variable"])
         text.append("<br>".join(
-            f"{escape(_HOVER_FIELDS.get(column, column.removeprefix('param:')))}: "
+            f"{escape(fields.get(column, column.removeprefix('param:')))}: "
             f"{escape('Not overridden' if pd.isna(value) else str(value))}"
             for column, value in row.items() if not pd.isna(value) or column.startswith("param:")
         ))
@@ -58,7 +64,10 @@ def interactive_plot(plot: _PreparedPlot) -> go.Figure:
     colours = plot.data["_plot_colour"]
     categories = colours.cat.categories
     palette = dict(zip(categories, hue_pal()(len(categories)))) if len(categories) else {}
+    labels = plot.observation_labels()
+    observation_colours = dict(zip(sorted(labels), hue_pal()(len(labels)))) if labels else {}
     seen = set()
+    seen_observations = set()
     for index, (_, panel) in enumerate(panels):
         row, col = divmod(index, cols)
         for _, series in panel.groupby("_plot_series", sort=False):
@@ -77,6 +86,22 @@ def interactive_plot(plot: _PreparedPlot) -> go.Figure:
                 connectgaps=False,
             ), row=row + 1, col=col + 1)
             seen.add(group)
+        if labels:
+            observations = plot.observations
+            for dimension in plot.facets:
+                value = panel[dimension].iloc[0]
+                keep = observations[dimension].isna() if pd.isna(value) else observations[dimension].eq(value)
+                observations = observations.loc[keep]
+            for source_id, series in observations.groupby("observation_id", sort=False):
+                fig.add_trace(go.Scatter(
+                    x=[date.isoformat() for date in series["Date"]], y=series["value"], mode="markers",
+                    name=escape(labels[source_id]), legendgroup=f"observation:{source_id}",
+                    showlegend=source_id not in seen_observations,
+                    marker={"color": observation_colours[source_id], "size": 7,
+                            "line": {"color": "#242424", "width": 0.7}},
+                    text=_hover_text(series, plot, observation=True), hovertemplate="%{text}<extra></extra>",
+                ), row=row + 1, col=col + 1)
+                seen_observations.add(source_id)
         # A partially filled final row can leave the bottom tick labels hidden.
         if index + cols >= count:
             fig.update_xaxes(showticklabels=True, title_text="Date", row=row + 1, col=col + 1)

@@ -1,6 +1,6 @@
 """Built-in and custom output metadata for display in plots."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import cache
 from importlib.resources import files
@@ -8,6 +8,8 @@ import json
 from pathlib import Path
 import re
 from types import MappingProxyType
+
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 
 @dataclass(frozen=True)
@@ -64,3 +66,10 @@ def _builtin_metadata() -> dict[str, OutputMetadata]:
 def get_output_metadata(output: str | Path) -> OutputMetadata | None:
     """Look up built-in metadata by output stem, instruction ID or filename."""
     return _builtin_metadata().get(_output_id(output))
+
+
+def _metadata_for(
+    outputs: Iterable[str], overrides: Mapping[str, OutputMetadata] | None,
+) -> dict[str, OutputMetadata | None]:
+    custom = {_output_id(key): value for key, value in (overrides or {}).items()}
+    return {output: custom.get(_output_id(output)) or get_output_metadata(output) for output in outputs}

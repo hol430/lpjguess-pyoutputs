@@ -1,10 +1,13 @@
 """Read LPJ-GUESS DAVE simulation outputs."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from math import isfinite
 from pathlib import Path
 
 import pandas
+
+from .metadata import OutputMetadata, _MONTHS
+from .observations import ObservationRegistry, _append_observations
 
 RepoPath = str | Path
 
@@ -115,10 +118,28 @@ def _normalise(df: pandas.DataFrame) -> pandas.DataFrame:
                  var_name="variable", value_name="value")
     return df
 
+
+def _long_output(data: pandas.DataFrame) -> pandas.DataFrame:
+    if "Year" not in data or "Day" in data or not all(month in data for month in _MONTHS):
+        return _normalise(data)
+    identity = _dimensions(data)
+    monthly = data.melt(id_vars=identity, value_vars=list(_MONTHS), var_name="_month", value_name="value")
+    month_number = monthly.pop("_month").map({month: f"{i:02}-01" for i, month in enumerate(_MONTHS, 1)})
+    dates = pandas.to_datetime(monthly.pop("Year").astype(str) + "-" + month_number, format="%Y-%m-%d")
+    monthly = monthly.assign(Date=dates, variable="monthly")
+    extra = [column for column in data if column not in identity and column not in _MONTHS]
+    if extra:
+        annual = _normalise(data[[*identity, *extra]])
+        monthly = pandas.concat([monthly, annual], ignore_index=True)
+    return monthly
+
+
 def read_dave(repos: RepoPath | Sequence[RepoPath],
               outputs: str | Sequence[str],
               sites: str | Sequence[str], *,
-              stale_threshold_secs: float = _STALE_THRESHOLD) -> pandas.DataFrame:
+              stale_threshold_secs: float = _STALE_THRESHOLD,
+              observations: ObservationRegistry | None = None,
+              metadata: Mapping[str, OutputMetadata] | None = None) -> pandas.DataFrame:
     """
     Reads simulation outputs from the given repositories and returns them as a pandas DataFrame.
 
@@ -127,6 +148,8 @@ def read_dave(repos: RepoPath | Sequence[RepoPath],
         outputs (str | Sequence[str]): The names of the output files to read from each repository.
         sites (str | Sequence[str]): The sites for which to read the simulation outputs.
         stale_threshold_secs: Maximum age relative to the newest output in the site directory.
+        observations: Registry of optional gridcell observations matched by site and bound column.
+        metadata: Output metadata overrides used to validate observation bindings.
 
     Returns:
         pandas.DataFrame: A DataFrame containing the combined simulation outputs.
@@ -142,14 +165,19 @@ def read_dave(repos: RepoPath | Sequence[RepoPath],
 
     frames = []
     for output in outputs:
+        monthly = observations is not None and observations._targets_monthly_series(output)
+        normalise = _long_output if monthly else _normalise
         for repo in paths:
             for site in sites:
                 site_path = _get_output_path(repo, output, site, stale_threshold_secs)
                 frame = pandas.read_table(site_path, sep=r"\s+")
-                frames.append(_normalise(frame).assign(repo=str(repo), site=site, output=_stem(output)))
+                frames.append(normalise(frame).assign(repo=str(repo), site=site, output=_stem(output)))
     populated = [frame for frame in frames if not frame.empty]
     if populated:
         result = pandas.concat(populated, ignore_index=True)
         extra_columns = [column for frame in frames for column in frame.columns if column not in result]
-        return result.reindex(columns=[*result.columns, *dict.fromkeys(extra_columns)]) if extra_columns else result
-    return frames[0] if frames else pandas.DataFrame()
+        if extra_columns:
+            result = result.reindex(columns=[*result.columns, *dict.fromkeys(extra_columns)])
+    else:
+        result = frames[0] if frames else pandas.DataFrame()
+    return _append_observations(result, observations, metadata) if observations is not None else result

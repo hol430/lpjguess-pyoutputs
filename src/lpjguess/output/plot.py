@@ -2,10 +2,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import pandas as pd
-from plotnine import aes, facet_wrap, geom_line, ggplot, labs, scale_colour_discrete, theme, theme_bw
+from plotnine import (aes, facet_wrap, geom_line, geom_point, ggplot, labs, scale_colour_discrete,
+                      scale_fill_discrete, theme, theme_bw)
 
 from ._labels import PlotLabels, _soil_labels
 from .metadata import OutputMetadata
+from .observations import ObservationRegistry, _gridcell_rows, _MATCH_KEYS, _model_rows
 from .read import RepoPath, _STALE_THRESHOLD, read_dave
 
 
@@ -28,6 +30,8 @@ def _plot_dimensions(data: pd.DataFrame, *, runner: bool = False) -> dict[str, s
     dimensions = {name: title for name, title in titles.items()
                   if ("variable" if name == "column" else name) in data}
     if runner:
+        if "site" in data:
+            dimensions["site"] = _DIMENSIONS["site"]
         dimensions.update({column: column.removeprefix("param:") for column in data if column.startswith("param:")})
     return dimensions
 
@@ -73,36 +77,54 @@ class _PreparedPlot:
     common_yaxis: bool
     labels: PlotLabels
     colour_title: str
+    observations: pd.DataFrame
+
+    def observation_labels(self) -> dict[str, str]:
+        if self.observations.empty:
+            return {}
+        labels = self.observations[["observation_id", "observation_label"]].drop_duplicates()
+        shared = labels["observation_label"].duplicated(keep=False)
+        return {source_id: f"{label} [{source_id}]" if repeated else label
+                for (source_id, label), repeated in zip(labels.itertuples(index=False, name=None), shared)}
 
 
 def _prepare_plot(data: pd.DataFrame, columns: str | Sequence[str] | None, common_yaxis: bool,
                   facet_by: str | Sequence[str], colour_by: str,
                   metadata: Mapping[str, OutputMetadata] | None = None, *,
                   dimensions: Mapping[str, str] = _DIMENSIONS) -> _PreparedPlot:
-    if data.empty:
+    model = _model_rows(data)
+    if model.empty:
         raise ValueError("No output data to plot")
 
-    columns = _select_columns(data, columns)
+    columns = _select_columns(model, columns)
     facet_names = [facet_by] if isinstance(facet_by, str) else facet_by
     facets = list(dict.fromkeys(
-        _resolve_dimension(name, "facet_by", data.columns, dimensions) for name in facet_names
+        _resolve_dimension(name, "facet_by", model.columns, dimensions) for name in facet_names
     ))
-    colour = _resolve_dimension(colour_by, "colour_by", data.columns, dimensions)
-    soil_labels = _soil_labels(data) if "layer" in (*facets, colour) else {}
+    colour = _resolve_dimension(colour_by, "colour_by", model.columns, dimensions)
+    soil_labels = _soil_labels(model) if "layer" in (*facets, colour) else {}
 
-    data = data[data["variable"].isin(columns)].copy()
-    series = [column for column in _SERIES_COLUMNS if column in data]
-    data["_plot_series"] = data.groupby(series, sort=False, dropna=False, observed=True).ngroup()
-    data["_plot_colour"] = data[colour].astype("category")
+    model = model[model["variable"].isin(columns)].copy()
+    series = [column for column in _SERIES_COLUMNS if column in model]
+    model["_plot_series"] = model.groupby(series, sort=False, dropna=False, observed=True).ngroup()
+    model["_plot_colour"] = model[colour].astype("category")
+    observations = pd.DataFrame()
+    if "source_kind" in data and data["source_kind"].eq("observation").any():
+        panel_keys = list(dict.fromkeys([*_MATCH_KEYS, *facets]))
+        panels = _gridcell_rows(model)[panel_keys].drop_duplicates()
+        observed = data.loc[data["source_kind"].eq("observation"),
+                            [*_MATCH_KEYS, "Date", "value", "observation_id", "observation_label",
+                             "quantity", "temporal_resolution", "units"]]
+        observations = observed.dropna(subset=["value"]).merge(panels, on=_MATCH_KEYS)
     colour_title = dimensions["column" if colour == "variable" else colour]
-    return _PreparedPlot(data, facets, colour, common_yaxis, PlotLabels(data, facets, colour, soil_labels, metadata),
-                         colour_title)
+    return _PreparedPlot(model, facets, colour, common_yaxis, PlotLabels(model, facets, colour, soil_labels, metadata),
+                         colour_title, observations)
 
 
 def _static_plot(plot: _PreparedPlot) -> ggplot:
     facet = facet_wrap(plot.facets, scales="fixed" if plot.common_yaxis else "free_y")
     facet.labeller = plot.labels
-    return (
+    figure = (
         ggplot(plot.data, aes(x="Date", y="value", colour="_plot_colour", group="_plot_series"))
         + geom_line()
         + facet
@@ -111,6 +133,12 @@ def _static_plot(plot: _PreparedPlot) -> ggplot:
         + theme_bw()
         + theme(legend_position="bottom")
     )
+    if not plot.observations.empty:
+        labels = plot.observation_labels()
+        figure += geom_point(aes(x="Date", y="value", fill="observation_id"), data=plot.observations,
+                             inherit_aes=False, shape="o", colour="#242424", size=2.3, stroke=0.35)
+        figure += scale_fill_discrete(name="Observations", labels=lambda breaks: [labels[key] for key in breaks])
+    return figure
 
 
 def plot_dave(
@@ -124,14 +152,17 @@ def plot_dave(
     *,
     metadata: Mapping[str, OutputMetadata] | None = None,
     stale_threshold_secs: float = _STALE_THRESHOLD,
+    observations: ObservationRegistry | None = None,
 ) -> ggplot:
     """Plot OzFlux output time series from one or more DAVE repositories.
 
     By default, plot columns shared by every output and use a common y-axis
     only when multiple outputs are requested. Use `facet_by=()` for one panel.
-    Pass `metadata` to add or override labels and units for this plot.
+    Pass `metadata` to add or override labels and units for this plot and
+    `observations` to plot matching gridcell measurements.
     """
-    data = read_dave(repos, outputs, sites, stale_threshold_secs=stale_threshold_secs)
+    data = read_dave(repos, outputs, sites, stale_threshold_secs=stale_threshold_secs,
+                     observations=observations, metadata=metadata)
     if common_yaxis is None:
         common_yaxis = not isinstance(outputs, str) and len(outputs) > 1
     return _static_plot(_prepare_plot(data, columns, common_yaxis, facet_by, colour_by, metadata))

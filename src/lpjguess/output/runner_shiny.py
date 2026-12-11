@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -15,6 +15,8 @@ import pandas as pd
 
 from ._explorer import PlotOptions, Result, SelectedData, capture, column_sets, keep_selection, output_choices
 from ._runner_catalog import RunnerSource, _catalog, _Catalog, _PARAMETER_NAMES, _source_directory
+from .metadata import OutputMetadata
+from .observations import ObservationRegistry, _model_rows
 from .plot import _plot_dimensions, _RUNNER_DIMENSIONS
 from .read import _nonnegative, _STALE_THRESHOLD
 from .runner import (
@@ -46,7 +48,8 @@ def _parameter_tokens(catalog: _Catalog, parameters: Sequence[str]) -> dict[str,
 
 def _runner_plot_code(directory: Path | None, catalog: _Catalog, selected: _Catalog,
                       outputs: Sequence[str], options: PlotOptions, threshold: float,
-                      common: Sequence[str], parameters: ParameterFilters) -> str:
+                      common: Sequence[str], parameters: ParameterFilters, *,
+                      site_map: Mapping[str, str] | None = None, uses_metadata: bool = False) -> str:
     if directory is not None:
         setup = "from lpjguess.output import plot_runner\n\n"
         source = repr(str(directory))
@@ -78,10 +81,19 @@ def _runner_plot_code(directory: Path | None, catalog: _Catalog, selected: _Cata
         filters["facet_by"] = list(options.facets)
     if options.colour != _RUNNER_COLOUR:
         filters["colour_by"] = options.colour
+    if site_map is not None:
+        setup += "# Use the ObservationRegistry passed to runner_shiny as `observations`.\n"
+        filters["site_map"] = dict(site_map)
+    if uses_metadata:
+        setup += "# Use the output metadata passed to runner_shiny as `metadata`.\n"
     output_arg = outputs[0] if len(outputs) == 1 else list(outputs)
-    if not filters and threshold == _STALE_THRESHOLD:
+    if not filters and not uses_metadata and threshold == _STALE_THRESHOLD:
         return f"{setup}plot_runner({source}, {output_arg!r}).show()"
     arguments = "".join(f"\n    {name}={value!r}," for name, value in filters.items())
+    if site_map is not None:
+        arguments += "\n    observations=observations,"
+    if uses_metadata:
+        arguments += "\n    metadata=metadata,"
     if threshold != _STALE_THRESHOLD:
         value = "float('inf')" if isinf(threshold) else repr(threshold)
         arguments += f"\n    stale_threshold_secs={value},"
@@ -112,12 +124,16 @@ def runner_shiny(
     *,
     stale_threshold_secs: float = _STALE_THRESHOLD,
     refresh_interval: float = 5000,
+    observations: ObservationRegistry | None = None,
+    site_map: Mapping[str, str] | None = None,
+    metadata: Mapping[str, OutputMetadata] | None = None,
 ) -> App:
     """Create a Shiny app for runner outputs.
 
     Pass an output directory, an object exposing that directory, or a job
     table from `list_runner_jobs()`. Leave it unset to open a directory from
     the app. Set `refresh_interval=0` to disable periodic filesystem checks.
+    When supplying `observations`, use `site_map` to map instruction files to sites.
     """
     _check_threshold(stale_threshold_secs)
     _nonnegative(refresh_interval, "refresh_interval")
@@ -307,7 +323,10 @@ def runner_shiny(
             if selection_result.value is None:
                 return Result(error=selection_result.error)
             files = selection_result.value
-            return cache.read((files, current.jobs.parameters), lambda: _read_files(files, current.jobs.parameters))
+            refresh_count = input.refresh() if observations is not None else None
+            return cache.read((files, current.jobs.parameters, refresh_count), lambda: _read_files(
+                files, current.jobs.parameters, observations=observations, site_map=site_map, metadata=metadata,
+            ))
 
         @render.ui
         def availability():
@@ -347,13 +366,15 @@ def runner_shiny(
                 return ""
             current, outputs = chosen
             directory = source.get()
-            common, _ = column_sets(data, _FILE_KEYS)
+            common, _ = column_sets(_model_rows(data), _FILE_KEYS)
             return _runner_plot_code(directory if isinstance(directory, Path) else None,
-                                     catalog(), current.jobs, outputs, options, stale_threshold_secs, common, filters())
+                                     catalog(), current.jobs, outputs, options, stale_threshold_secs, common, filters(),
+                                     site_map=site_map if observations is not None else None,
+                                     uses_metadata=metadata is not None)
 
         plot_server(input, load=load, file_keys=_FILE_KEYS, default_facets=lambda: _RUNNER_FACETS,
                     multiple_outputs=lambda: len(input.outputs() or ()) > 1, code_for=code_for,
                     file_prefix="runner", default_colour=_RUNNER_COLOUR,
-                    dimensions_for=partial(_plot_dimensions, runner=True))
+                    dimensions_for=partial(_plot_dimensions, runner=True), metadata=metadata)
 
     return App(app_ui, server)
