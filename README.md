@@ -63,6 +63,44 @@ parameter in the runner's parameter file. For example, the parameter
 
 ## Comparing with observations
 
+### Using the OzFlux site observations
+
+Download the OzFlux site observation CSVs from hie-storage. Pass the path to
+your downloaded data directory to the OzFlux adapter when you register the
+observations.
+
+```python
+from lpjguess.output import ObservationRegistry, plot_dave
+from lpjguess.output.adapters.ozflux import register_observations
+
+observations = ObservationRegistry()
+register_observations(observations, data_dir="/path/to/data")
+plot_dave(
+    "/path/to/dave", "dlai", "CumberlandPlain", columns="Total",
+    observations=observations,
+).show()
+```
+
+Default bindings use gridcell outputs for MODIS LAI (`dlai.Total`), OzFlux and
+GOSIF GPP (`dgpp.Total`), OzFlux NEE (`dnee.NEE`), ecosystem respiration
+(`dreco.Reco`), and live tree biomass (`agb_tree.total`). Enable the relevant
+output in your model run. For `dgpp`, `dnee`, and `dreco`, import
+`GRIDCELL_METADATA` from the adapter and pass `metadata=GRIDCELL_METADATA`.
+The carbon adapters convert observations from grams to kilograms of carbon.
+
+The adapter also covers TERN PAI, EucFACE soil water, OzFlux ET and forcing,
+SMIPS, and the remaining inventory measurements. Import `SOURCE_IDS` to see
+the full list. Pass `sources=` to register a subset, and use
+`observations.bind(source_id, output=..., column=...)` to match a source to
+your gridcell output. Set `bind_defaults=False` to supply all bindings
+yourself. SMIPS ET (`smips-et`) and water storage (`smips-sw`) require
+confirmed source units supplied as `source_units={source_id: unit}`.
+`load_observation(source_id, data_dir)` reads a single CSV series into a
+DataFrame for inspection. The adapter was verified against the data at
+`daveanalysis` commit `c61ecb7`.
+
+### Registering your own datasets
+
 Create an `ObservationRegistry` for your measurements and bind each source to
 the model output and column it can be compared with. Supply a DataFrame or a
 function that reads your dataset and returns `site`, `Date`, and `value`
