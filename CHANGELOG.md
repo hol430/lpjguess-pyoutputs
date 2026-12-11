@@ -11,4 +11,6 @@ runner itself, in addition to changes in the Python wrapper.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-11
+
 - Initial release of the Python wrapper for LPJ-GUESS output analysis.
