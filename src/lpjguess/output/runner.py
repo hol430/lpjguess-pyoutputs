@@ -286,8 +286,12 @@ def plot_runner(
     metadata: Mapping[str, OutputMetadata] | None = None,
     observations: ObservationRegistry | None = None,
     site_map: Mapping[str, str] | None = None,
+    observation_style: str = "auto",
 ) -> ggplot:
-    """Compare runner time series, optionally faceting or colouring by parameter overrides."""
+    """Compare runner time series, optionally faceting or colouring by parameter overrides.
+
+    Use `observation_style` to choose "auto", "points", "lines" or "both" as in `plot_dave`.
+    """
     selected = _output_names(outputs)
     data = read_runner(source, selected, simulations, instruction_files, parameters,
                        stale_threshold_secs=stale_threshold_secs, missing=missing, metadata=metadata,
@@ -297,5 +301,6 @@ def plot_runner(
         if not columns:
             raise ValueError("No data columns are shared by every selected runner output. Provide columns explicitly.")
     shared_scale = len(selected) > 1 if common_yaxis is None else common_yaxis
-    return _static_plot(_prepare_plot(data, columns, shared_scale, facet_by, colour_by, metadata,
-                                     dimensions=_plot_dimensions(data, runner=True)))
+    plot = _prepare_plot(data, columns, shared_scale, facet_by, colour_by, metadata,
+                         dimensions=_plot_dimensions(data, runner=True))
+    return _static_plot(plot, observation_style)

@@ -11,10 +11,10 @@ from typing import TYPE_CHECKING
 
 import pandas as pd
 
-from ._explorer import PlotOptions, Result, SelectedData, capture, keep_selection, output_choices
+from ._explorer import PlotOptions, Result, SelectedData, capture
 from ._inventory import OutputFile, scan_outputs
 from .metadata import OutputMetadata
-from .observations import ObservationRegistry, _model_rows
+from .observations import ObservationRegistry
 from .read import RepoPath, _nonnegative, _ozflux_dir, _STALE_THRESHOLD, _validate_repos, read_dave
 
 if TYPE_CHECKING:
@@ -73,26 +73,19 @@ class _Snapshot:
 
 def _scan(repos: tuple[str, ...], sites: tuple[str, ...], threshold: float) -> _Snapshot:
     records = []
-    shared: set[str] | None = None
     for repo in repos:
         for site in sites:
             files = scan_outputs(_ozflux_dir(Path(repo)) / site / "out", threshold)
-            available = {file.output for file in files if file.status == "Available"}
-            shared = available if shared is None else shared & available
             records.extend((repo, site, file) for file in files)
-    return _Snapshot(repos, sites, tuple(records), tuple(sorted(shared or ())))
+    available = {file.output for _, _, file in records if file.status == "Available"}
+    return _Snapshot(repos, sites, tuple(records), tuple(sorted(available)))
 
 
 def _read_selection(snapshot: _Snapshot, outputs: tuple[str, ...], threshold: float, *,
                     observations: ObservationRegistry | None = None,
                     metadata: Mapping[str, OutputMetadata] | None = None) -> pd.DataFrame:
-    data = read_dave(snapshot.repos, outputs, snapshot.sites, stale_threshold_secs=threshold,
-                     observations=observations, metadata=metadata)
-    model = _model_rows(data)
-    expected = len(snapshot.repos) * len(snapshot.sites) * len(outputs)
-    if model.empty or len(model[list(_FILE_KEYS)].drop_duplicates()) != expected:
-        raise ValueError("One or more selected output files contain no data rows.")
-    return data
+    return read_dave(snapshot.repos, outputs, snapshot.sites, stale_threshold_secs=threshold,
+                     missing="warn", observations=observations, metadata=metadata)
 
 
 def _plot_code(snapshot: _Snapshot, outputs: tuple[str, ...], options: PlotOptions, threshold: float, *,
@@ -101,13 +94,15 @@ def _plot_code(snapshot: _Snapshot, outputs: tuple[str, ...], options: PlotOptio
         "repos": list(snapshot.repos), "outputs": list(outputs), "sites": list(snapshot.sites),
         "columns": list(options.columns), "common_yaxis": options.common_yaxis,
         "facet_by": list(options.facets), "colour_by": options.colour,
-        "stale_threshold_secs": threshold,
+        "stale_threshold_secs": threshold, "missing": "warn",
     }
     arguments = "\n".join(f"    {name}={value!r}," for name, value in args.items())
     setup = "from lpjguess.output import plot_dave\n\n"
     if uses_observations:
         setup += "# Use the ObservationRegistry passed to dave_shiny as `observations`.\n"
         arguments += "\n    observations=observations,"
+        if options.observation_style != "auto":
+            arguments += f"\n    observation_style={options.observation_style!r},"
     if uses_metadata:
         setup += "# Use the output metadata passed to dave_shiny as `metadata`.\n"
         arguments += "\n    metadata=metadata,"
@@ -125,9 +120,12 @@ def dave_shiny(
     """Create a local Shiny app for exploring DAVE repository outputs.
 
     Pass paths to preselect repositories or a mapping of labels to paths.
+    The initial site is CumberlandPlain when shared by all selected repositories,
+    otherwise the first shared site alphabetically.
     `stale_threshold_secs` is the allowed age relative to the newest output
     in each site. `refresh_interval` is in milliseconds. Set it to zero to
     check files only when selections change or Refresh files is clicked.
+    Selected outputs are plotted wherever they are available across selected sites and sources.
     Pass `observations` to include registered measurements in plots and downloads.
     """
     _nonnegative(stale_threshold_secs, "stale_threshold_secs")
@@ -136,6 +134,7 @@ def dave_shiny(
 
     from shiny import App, reactive, render, ui
 
+    from ._pickers import picker_server, picker_ui
     from ._shiny import explorer_tabs, file_grid, plot_controls, plot_server
 
     def default_facets(sources: Sequence[str]) -> tuple[str, ...]:
@@ -152,11 +151,11 @@ def dave_shiny(
             ui.input_selectize("sources", "Selected sources", _source_choices(initial_sources),
                                selected=list(initial_sources), multiple=True,
                                options={"items": list(initial_sources)}),
-            ui.input_selectize("sites", "Sites shared by all sources", [], multiple=True),
-            ui.input_selectize("outputs", "Outputs shared by all sites and sources", [], multiple=True),
+            picker_ui("sites", "Sites shared by all sources", "site"),
+            picker_ui("outputs", "Outputs across selected sites and sources", "output"),
             ui.input_action_button("refresh", "Refresh files"),
             ui.hr(),
-            plot_controls(default_facets(tuple(initial_sources))),
+            plot_controls(default_facets(tuple(initial_sources)), show_observations=observations is not None),
             width=345,
         ),
         ui.output_ui("availability"),
@@ -170,7 +169,10 @@ def dave_shiny(
         sources = reactive.value(initial_sources)
         site_choices = reactive.value(())
         snapshot = reactive.value(_Snapshot((), (), (), ()))
-        shared_outputs = reactive.value(())
+        available_outputs = reactive.value(())
+        selected_sites = picker_server("sites", site_choices.get, item="site", preferred="CumberlandPlain")
+        selected_outputs = picker_server("outputs", available_outputs.get, item="output", preferred="dave_lai",
+                                         observations=observations, keep_missing=True)
         cache = SelectedData()
 
         @reactive.calc
@@ -201,38 +203,23 @@ def dave_shiny(
             input.refresh()
             paths = selected_repos()
             choices = _common_sites(paths)
-            sites = tuple(site for site in (input.sites() or ()) if site in choices)
+            sites = tuple(site for site in selected_sites() if site in choices)
             current = _scan(paths, sites, stale_threshold_secs)
             with reactive.isolate():
                 if choices != site_choices.get():
                     site_choices.set(choices)
                 if current != snapshot.get():
                     snapshot.set(current)
-                if current.outputs != shared_outputs.get():
-                    shared_outputs.set(current.outputs)
-
-        @reactive.effect
-        def sync_sites():
-            choices = site_choices.get()
-            with reactive.isolate():
-                selected = keep_selection(input.sites() or (), choices, choices[:1])
-                ui.update_selectize("sites", choices=list(choices), selected=selected)
-
-        @reactive.effect
-        def sync_outputs():
-            choices = shared_outputs.get()
-            default = ("dave_lai",) if "dave_lai" in choices else choices[:1]
-            with reactive.isolate():
-                selected = keep_selection(input.outputs() or (), choices, default)
-                ui.update_selectize("outputs", choices=output_choices(choices), selected=selected)
+                if current.outputs != available_outputs.get():
+                    available_outputs.set(current.outputs)
 
         @reactive.calc
         def selection():
             current = snapshot.get()
-            sites, outputs = tuple(input.sites() or ()), tuple(input.outputs() or ())
+            sites, outputs = selected_sites(), selected_outputs()
             if current.repos != selected_repos() or set(current.sites) != set(sites):
                 return None
-            if current.sites and outputs and set(outputs) <= set(current.outputs):
+            if current.sites and outputs:
                 return current, outputs
             return None
 
@@ -243,8 +230,7 @@ def dave_shiny(
                 return Result()
             current, outputs = chosen
             files = tuple(file for _, _, file in current.files if file.output in outputs)
-            refresh = input.refresh() if observations is not None else None
-            key = current.repos, current.sites, outputs, files, refresh
+            key = current.repos, current.sites, outputs, files, input.refresh()
             return cache.read(key, lambda: _read_selection(current, outputs, stale_threshold_secs,
                                                            observations=observations, metadata=metadata))
 
@@ -257,14 +243,14 @@ def dave_shiny(
                 message = "No sites with output directories are shared by all selected sources."
             elif not current.sites:
                 message = "Select one or more sites shared by all selected sources."
-            elif not current.outputs:
-                message = "No fresh outputs are shared by all selected sites and sources. See Files for details."
             elif not selection():
-                message = "Select one or more shared outputs."
+                message = ("Select one or more outputs." if current.outputs
+                           else "No fresh outputs are available for the selected sites and sources. See Files for details.")
             else:
                 excluded = sum(file.status != "Available" for _, _, file in current.files)
                 message = (f"{len(current.repos)} source(s), {len(current.sites)} site(s), "
-                           f"{len(current.outputs)} shared fresh output(s). {excluded} file(s) excluded.")
+                           f"{len(current.outputs)} fresh output(s) available across the selection. "
+                           f"{excluded} file(s) excluded.")
             return ui.p(message, role="status", class_="text-body-secondary")
 
         @render.data_frame
@@ -278,7 +264,7 @@ def dave_shiny(
 
         plot_server(input, load=load, file_keys=_FILE_KEYS,
                     default_facets=lambda: default_facets(selected_repos()),
-                    multiple_outputs=lambda: len(input.outputs() or ()) > 1,
+                    multiple_outputs=lambda: len(selected_outputs()) > 1,
                     code_for=code_for, file_prefix="dave", metadata=metadata)
 
     return App(app_ui, server)

@@ -1,18 +1,19 @@
 """Shared Shiny controls and rendering for output explorers."""
 
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 
 import pandas as pd
 from plotly.graph_objects import FigureWidget
 from shiny import Inputs, reactive, render, req, ui
 from shinywidgets import output_widget, render_plotly
 
-from ._explorer import PlotOptions, Result, capture, column_sets, keep_selection, plot_image
+from ._explorer import PlotOptions, Result, capture, column_sets, comparison_metrics, keep_selection, plot_image
 from ._interactive import interactive_plot
 from ._inventory import format_file_size
 from .metadata import OutputMetadata
 from .observations import _model_rows, _OBSERVATION_MESSAGES
-from .plot import _DIMENSIONS, _plot_dimensions, _prepare_plot
+from .plot import _DIMENSIONS, _OBSERVATION_STYLES, _plot_dimensions, _prepare_plot
 
 
 _PLOT_STYLE = """
@@ -81,7 +82,7 @@ def file_grid(data: pd.DataFrame) -> render.DataGrid:
 
 
 def plot_controls(default_facets: tuple[str, ...], default_colour: str = "column",
-                  dimensions: Mapping[str, str] = _DIMENSIONS):
+                  dimensions: Mapping[str, str] = _DIMENSIONS, *, show_observations: bool = False):
     return ui.TagList(
         ui.h4("Plot options"),
         ui.input_select("column_mode", "Data columns", {
@@ -95,6 +96,8 @@ def plot_controls(default_facets: tuple[str, ...], default_colour: str = "column
         ),
         ui.input_selectize("facet", "Facet by", dict(dimensions), selected=list(default_facets), multiple=True),
         ui.input_select("colour", "Colour by", dict(dimensions), selected=default_colour),
+        ui.input_select("observation_style", "Observation style", _OBSERVATION_STYLES)
+        if show_observations else None,
         ui.input_select("yaxis", "Y-axis scales", {
             "auto": "Automatic (by output count)", "shared": "Shared", "free": "Independent",
         }),
@@ -109,6 +112,7 @@ def explorer_tabs(*extra_tabs):
                  class_="text-body-secondary mt-3"),
             ui.tags.style(_PLOT_STYLE),
             ui.div(output_widget("plot"), class_="lpjguess-interactive-plot"),
+            ui.output_ui("metrics"),
             ui.div(
                 ui.download_button("download_png", "Download PNG"),
                 ui.download_button("download_pdf", "Download PDF"),
@@ -190,6 +194,10 @@ def plot_server(input: Inputs, *,
         return Result(PlotOptions(columns, multiple_outputs() if scale == "auto" else scale == "shared",
                                   facets, colour))
 
+    # Style changes only affect rendering and generated code, not preparation or scores.
+    def observation_style():
+        return input.observation_style() if "observation_style" in input else "auto"
+
     @reactive.calc
     def plotted_data():
         data, selected = load().value, options().value
@@ -208,7 +216,7 @@ def plot_server(input: Inputs, *,
     @reactive.calc
     def interactive():
         ready = prepared().value
-        return capture(lambda: interactive_plot(ready)) if ready is not None else Result()
+        return capture(lambda: interactive_plot(ready, observation_style())) if ready is not None else Result()
 
     @render.ui
     def messages():
@@ -232,6 +240,29 @@ def plot_server(input: Inputs, *,
             widget._config.update(displaylogo=False, scrollZoom=True, responsive=True)
             return widget
 
+    @render.ui
+    def metrics():
+        ready = prepared().value
+        if ready is None:
+            return None
+        if ready.observations.empty:
+            data = load().value
+            if data is not None and "source_kind" in data:
+                measured = data.loc[data["source_kind"].eq("observation") & data["value"].notna(), "variable"]
+                if not measured.empty:
+                    return ui.p("Include ", ui.strong(", ".join(sorted(measured.unique()))),
+                                " under Data columns to compare with observations.",
+                                class_="text-body-secondary mt-3")
+            return None
+        comparisons = comparison_metrics(ready)
+        table = comparisons.to_html(index=False, border=0, na_rep="—", float_format="{:.4g}".format,
+                                    classes="table table-sm align-middle", escape=True)
+        return ui.div(
+            ui.h4("Observation comparison"),
+            ui.div(ui.HTML(table), class_="table-responsive"),
+            class_="mt-3",
+        )
+
     @render.data_frame
     def preview():
         data = plotted_data()
@@ -241,7 +272,7 @@ def plot_server(input: Inputs, *,
     @render.code
     def code():
         selected = options().value
-        return code_for(selected) if selected is not None else ""
+        return code_for(replace(selected, observation_style=observation_style())) if selected is not None else ""
 
     @render.download_button(filename=f"{file_prefix}-data.csv")
     def download_data():
@@ -253,10 +284,10 @@ def plot_server(input: Inputs, *,
     def download_png():
         ready = prepared().value
         req(ready is not None)
-        yield plot_image(ready, "png")
+        yield plot_image(ready, "png", observation_style())
 
     @render.download_button(filename=f"{file_prefix}-plot.pdf")
     def download_pdf():
         ready = prepared().value
         req(ready is not None)
-        yield plot_image(ready, "pdf")
+        yield plot_image(ready, "pdf", observation_style())

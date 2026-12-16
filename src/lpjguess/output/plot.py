@@ -3,7 +3,7 @@ from dataclasses import dataclass
 
 import pandas as pd
 from plotnine import (aes, facet_wrap, geom_line, geom_point, ggplot, labs, scale_colour_discrete,
-                      scale_fill_discrete, theme, theme_bw)
+                      scale_linetype_manual, scale_shape_manual, theme, theme_bw)
 
 from ._labels import PlotLabels, _soil_labels
 from .metadata import OutputMetadata
@@ -23,6 +23,8 @@ _RUNNER_DIMENSIONS = {
 _SERIES_COLUMNS = (
     "run_id", "repo", "site", "output", "variable", "Lon", "Lat", "stand", "patch", "pft", "indiv", "layer",
 )
+_OBSERVATION_STYLES = {"auto": "Automatic", "points": "Points", "lines": "Lines", "both": "Lines and points"}
+_INTERVAL_DAYS = {"daily": 1, "8-day": 8, "monthly": 30.44, "annual": 365.25}
 
 
 def _plot_dimensions(data: pd.DataFrame, *, runner: bool = False) -> dict[str, str]:
@@ -88,6 +90,33 @@ class _PreparedPlot:
                 for (source_id, label), repeated in zip(labels.itertuples(index=False, name=None), shared)}
 
 
+def _style_observations(plot: _PreparedPlot, style: str) -> pd.DataFrame:
+    """Keep each site, binding, product and panel separate, including in an unfaceted plot."""
+    if style not in _OBSERVATION_STYLES:
+        raise ValueError(f"Invalid observation_style {style!r}. Choose from {', '.join(_OBSERVATION_STYLES)}")
+    data = plot.observations
+    if data.empty:
+        return data
+    keys = list(dict.fromkeys([*_MATCH_KEYS, *plot.facets, "observation_id"]))
+    series = data.groupby(keys, sort=False, dropna=False, observed=True).ngroup()
+    data = data.assign(_obs_series=series).sort_values(["_obs_series", "Date"])
+    dates = data.groupby("_obs_series", sort=False)["Date"]
+    interval = data["temporal_resolution"].map(_INTERVAL_DAYS)
+    # Allow for calendar variation and the short MODIS interval at year end.
+    elapsed = dates.diff() / pd.Timedelta(days=1)
+    data["_obs_segment"] = (elapsed.isna() | elapsed.gt(1.5 * interval)).cumsum()
+    if style == "auto":
+        count = dates.transform("size")
+        span = (dates.transform("last") - dates.transform("first")) / pd.Timedelta(days=1)
+        lines = (count >= 3) & (count >= 0.75 * (1 + span / interval))
+    else:
+        lines = style in ("lines", "both")
+    # A line cannot show an isolated reading, even in explicit line mode.
+    data["_obs_line"] = lines & data["_obs_segment"].duplicated(keep=False)
+    data["_obs_point"] = (style == "both") | ~data["_obs_line"]
+    return data
+
+
 def _prepare_plot(data: pd.DataFrame, columns: str | Sequence[str] | None, common_yaxis: bool,
                   facet_by: str | Sequence[str], colour_by: str,
                   metadata: Mapping[str, OutputMetadata] | None = None, *,
@@ -111,7 +140,10 @@ def _prepare_plot(data: pd.DataFrame, columns: str | Sequence[str] | None, commo
     observations = pd.DataFrame()
     if "source_kind" in data and data["source_kind"].eq("observation").any():
         panel_keys = list(dict.fromkeys([*_MATCH_KEYS, *facets]))
-        panels = _gridcell_rows(model)[panel_keys].drop_duplicates()
+        # A reference shared by differently coloured runs appears once, in neutral grey.
+        panels = _gridcell_rows(model)[[*panel_keys, "_plot_colour"]].drop_duplicates()
+        panels.loc[panels.duplicated(panel_keys, keep=False), "_plot_colour"] = None
+        panels = panels.drop_duplicates(panel_keys)
         observed = data.loc[data["source_kind"].eq("observation"),
                             [*_MATCH_KEYS, "Date", "value", "observation_id", "observation_label",
                              "quantity", "temporal_resolution", "units"]]
@@ -121,23 +153,41 @@ def _prepare_plot(data: pd.DataFrame, columns: str | Sequence[str] | None, commo
                          colour_title, observations)
 
 
-def _static_plot(plot: _PreparedPlot) -> ggplot:
+def _static_plot(plot: _PreparedPlot, observation_style: str = "auto") -> ggplot:
     facet = facet_wrap(plot.facets, scales="fixed" if plot.common_yaxis else "free_y")
     facet.labeller = plot.labels
+    colours = plot.data["_plot_colour"]
     figure = (
         ggplot(plot.data, aes(x="Date", y="value", colour="_plot_colour", group="_plot_series"))
         + geom_line()
         + facet
         + labs(x="Date", y="", colour=plot.colour_title)
-        + scale_colour_discrete(labels=lambda breaks: plot.labels.legend(plot.colour, breaks))
+        + scale_colour_discrete(breaks=True if colours.isna().any() else colours.cat.categories.tolist(),
+                                labels=lambda breaks: plot.labels.legend(plot.colour, breaks))
         + theme_bw()
-        + theme(legend_position="bottom")
+        + theme(legend_position="bottom", legend_box="vertical")
     )
-    if not plot.observations.empty:
+    observations = _style_observations(plot, observation_style)
+    if not observations.empty:
         labels = plot.observation_labels()
-        figure += geom_point(aes(x="Date", y="value", fill="observation_id"), data=plot.observations,
-                             inherit_aes=False, shape="o", colour="#242424", size=2.3, stroke=0.35)
-        figure += scale_fill_discrete(name="Observations", labels=lambda breaks: [labels[key] for key in breaks])
+        lines = observations.loc[observations["_obs_line"]]
+        points = observations.loc[observations["_obs_point"]]
+        # Use the same limits so mixed point and line products share one legend.
+        legend = {"name": "Observations", "labels": labels, "limits": list(labels)}
+        if not lines.empty:
+            dashes = ("dashed", "dotted", "dashdot")
+            products = set(lines["observation_id"])
+            types = {key: dashes[i % len(dashes)] if key in products else "" for i, key in enumerate(labels)}
+            figure += geom_line(aes(group="_obs_segment", linetype="observation_id"),
+                                data=lines, size=1.15, show_legend={"color": False})
+            figure += scale_linetype_manual(values=types, **legend)
+        if not points.empty:
+            shapes = ("o", "s", "D", "^", "v")
+            products = set(points["observation_id"])
+            symbols = {key: shapes[i % len(shapes)] if key in products else "" for i, key in enumerate(labels)}
+            figure += geom_point(aes(group="_obs_series", shape="observation_id"), data=points,
+                                 fill="white", size=2.3, stroke=0.9, show_legend={"color": False})
+            figure += scale_shape_manual(values=symbols, **legend)
     return figure
 
 
@@ -152,7 +202,9 @@ def plot_dave(
     *,
     metadata: Mapping[str, OutputMetadata] | None = None,
     stale_threshold_secs: float = _STALE_THRESHOLD,
+    missing: str = "error",
     observations: ObservationRegistry | None = None,
+    observation_style: str = "auto",
 ) -> ggplot:
     """Plot OzFlux output time series from one or more DAVE repositories.
 
@@ -160,9 +212,13 @@ def plot_dave(
     only when multiple outputs are requested. Use `facet_by=()` for one panel.
     Pass `metadata` to add or override labels and units for this plot and
     `observations` to plot matching gridcell measurements.
+    Set `observation_style` to "points", "lines" or "both" to override "auto",
+    which draws lines for dense, regular measurements and points otherwise.
+    Set `missing` to "warn" or "ignore" to plot only available files.
     """
     data = read_dave(repos, outputs, sites, stale_threshold_secs=stale_threshold_secs,
-                     observations=observations, metadata=metadata)
+                     missing=missing, observations=observations, metadata=metadata)
     if common_yaxis is None:
         common_yaxis = not isinstance(outputs, str) and len(outputs) > 1
-    return _static_plot(_prepare_plot(data, columns, common_yaxis, facet_by, colour_by, metadata))
+    plot = _prepare_plot(data, columns, common_yaxis, facet_by, colour_by, metadata)
+    return _static_plot(plot, observation_style)

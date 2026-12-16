@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from ..metadata import OutputMetadata
+from ..metadata import get_output_metadata
 from ..observations import ObservationRegistry
 
 
@@ -88,19 +88,27 @@ for file, variable, quantity, units, label in _INVENTORY:
 
 SOURCE_IDS = tuple(_SERIES)
 
-# Daily CommonOutput carbon columns use kg C per square metre per day.
-GRIDCELL_METADATA = {
-    output: OutputMetadata(label, units=_CARBON_UNITS, aggregation_level="gridcell", temporal_resolution="daily")
-    for output, label in (("dgpp", "GPP"), ("dnee", "NEE"), ("dreco", "Ecosystem respiration"))
-}
 _DEFAULT_BINDINGS = {
     "modis-lai": ("dlai", "Total", True),
+    "tern-pai-dcp": ("dlai", "Total", True),
+    "tern-pai-dhp": ("dlai", "Total", True),
     "flux-gpp": ("dgpp", "Total", False),
     "flux-nee": ("dnee", "NEE", False),
     "flux-reco": ("dreco", "Reco", False),
+    "flux-et": ("et", "total", False),
     "gosif-gpp": ("dgpp", "Total", True),
     "inventory-live-biomass": ("agb_tree", "total", True),
-    "inventory-live-biomass-repeat": ("agb_tree", "total", True),
+    "inventory-ba": ("tree_structure", "basal_area", True),
+    "inventory-height": ("tree_structure", "height_mean", True),
+    "inventory-height-90p": ("tree_structure", "height_p90", True),
+    "inventory-diameter": ("tree_structure", "diam_qmd", True),
+    "inventory-diameter-90p": ("tree_structure", "diam_p90", True),
+}
+
+# Retained for callers that explicitly pass the adapter's metadata to read or plot.
+GRIDCELL_METADATA = {
+    output: entry for output, _, _ in _DEFAULT_BINDINGS.values()
+    if (entry := get_output_metadata(output)) is not None
 }
 
 
@@ -143,7 +151,10 @@ def register_observations(
 
     Select IDs from SOURCE_IDS or omit sources to use all CSV series with
     declared units. Supply source_units for SMIPS ET and soil water storage.
-    Use GRIDCELL_METADATA when reading or plotting the daily carbon columns.
+    MODIS LAI and both TERN PAI methods serve as separate references for dlai.Total.
+    Inventory visits provide separate references for tree_structure and agb_tree.
+    Daily OzFlux ET matches et.total, including evaporation, transpiration and interception.
+    With no explicit sources, only files present in data_dir get default bindings.
     Set bind_defaults=False to supply your own model bindings. Return registry.
     """
     source_units = source_units or {}
@@ -170,7 +181,9 @@ def register_observations(
             source_id, quantity=series.quantity, units=units, temporal_resolution=series.resolution,
             label=series.label, data=partial(load_observation, source_id, root),
         )
-        if bind_defaults and source_id in _DEFAULT_BINDINGS:
-            output, column, reference = _DEFAULT_BINDINGS[source_id]
+        # Additional visits compare against the same model column as the first visit.
+        binding = _DEFAULT_BINDINGS.get(source_id.removesuffix("-repeat"))
+        if bind_defaults and binding and (sources is not None or (root / series.file).is_file()):
+            output, column, reference = binding
             registry.bind(source_id, output=output, column=column, reference=reference)
     return registry

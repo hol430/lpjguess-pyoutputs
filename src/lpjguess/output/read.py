@@ -3,9 +3,11 @@
 from collections.abc import Mapping, Sequence
 from math import isfinite
 from pathlib import Path
+from warnings import warn
 
 import pandas
 
+from ._inventory import scan_outputs
 from .metadata import OutputMetadata, _MONTHS
 from .observations import ObservationRegistry, _append_observations
 
@@ -138,6 +140,7 @@ def read_dave(repos: RepoPath | Sequence[RepoPath],
               outputs: str | Sequence[str],
               sites: str | Sequence[str], *,
               stale_threshold_secs: float = _STALE_THRESHOLD,
+              missing: str = "error",
               observations: ObservationRegistry | None = None,
               metadata: Mapping[str, OutputMetadata] | None = None) -> pandas.DataFrame:
     """
@@ -148,6 +151,7 @@ def read_dave(repos: RepoPath | Sequence[RepoPath],
         outputs (str | Sequence[str]): The names of the output files to read from each repository.
         sites (str | Sequence[str]): The sites for which to read the simulation outputs.
         stale_threshold_secs: Maximum age relative to the newest output in the site directory.
+        missing: Set to "warn" or "ignore" to skip unavailable files and files with no data rows.
         observations: Registry of optional gridcell observations matched by site and bound column.
         metadata: Output metadata overrides used to validate observation bindings.
 
@@ -155,6 +159,8 @@ def read_dave(repos: RepoPath | Sequence[RepoPath],
         pandas.DataFrame: A DataFrame containing the combined simulation outputs.
     """
     _nonnegative(stale_threshold_secs, "stale_threshold_secs")
+    if missing not in ("error", "warn", "ignore"):
+        raise ValueError("missing must be 'error', 'warn', or 'ignore'")
     paths = _validate_repos(repos)
 
     # Convert scalar inputs to lists.
@@ -163,16 +169,48 @@ def read_dave(repos: RepoPath | Sequence[RepoPath],
     if isinstance(sites, str):
         sites = [sites]
 
-    frames = []
+    skip_unavailable = missing != "error"
+    inventory = {
+        (repo, site): {file.output: file for file in scan_outputs(_ozflux_dir(repo) / site / "out",
+                                                                 stale_threshold_secs)}
+        for repo in paths for site in sites
+    } if skip_unavailable else {}
+    frames, skipped = [], []
     for output in outputs:
+        name = _stem(output)
         monthly = observations is not None and observations._targets_monthly_series(output)
         normalise = _long_output if monthly else _normalise
         for repo in paths:
             for site in sites:
-                site_path = _get_output_path(repo, output, site, stale_threshold_secs)
-                frame = pandas.read_table(site_path, sep=r"\s+")
-                frames.append(normalise(frame).assign(repo=str(repo), site=site, output=_stem(output)))
+                target = f"{repo.name}/{site}/{name}"
+                if skip_unavailable:
+                    file = inventory[repo, site].get(name)
+                    if file is None or file.status != "Available":
+                        skipped.append(f"{target} ({file.status if file else 'Missing'})")
+                        continue
+                    site_path = file.path
+                else:
+                    site_path = _get_output_path(repo, output, site, stale_threshold_secs)
+                try:
+                    frame = pandas.read_table(site_path, sep=r"\s+")
+                except (FileNotFoundError, PermissionError, pandas.errors.EmptyDataError):
+                    if not skip_unavailable:
+                        raise
+                    skipped.append(f"{target} (Unavailable)")
+                    continue
+                if skip_unavailable and frame.empty:
+                    skipped.append(f"{target} (No data rows)")
+                    continue
+                data = normalise(frame)
+                if skip_unavailable and data.empty:
+                    skipped.append(f"{target} (No measurement rows)")
+                    continue
+                frames.append(data.assign(repo=str(repo), site=site, output=name))
     populated = [frame for frame in frames if not frame.empty]
+    if missing == "warn" and skipped:
+        warn(f"Skipped {', '.join(skipped)}.", stacklevel=2)
+    if skip_unavailable and not populated:
+        raise ValueError("No selected output files contain available data.")
     if populated:
         result = pandas.concat(populated, ignore_index=True)
         extra_columns = [column for frame in frames for column in frame.columns if column not in result]

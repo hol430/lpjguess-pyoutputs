@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 import pandas as pd
 
-from ._explorer import PlotOptions, Result, SelectedData, capture, column_sets, keep_selection, output_choices
+from ._explorer import PlotOptions, Result, SelectedData, capture, column_sets, keep_selection
 from ._runner_catalog import RunnerSource, _catalog, _Catalog, _PARAMETER_NAMES, _source_directory
 from .metadata import OutputMetadata
 from .observations import ObservationRegistry, _model_rows
@@ -84,6 +84,8 @@ def _runner_plot_code(directory: Path | None, catalog: _Catalog, selected: _Cata
     if site_map is not None:
         setup += "# Use the ObservationRegistry passed to runner_shiny as `observations`.\n"
         filters["site_map"] = dict(site_map)
+        if options.observation_style != "auto":
+            filters["observation_style"] = options.observation_style
     if uses_metadata:
         setup += "# Use the output metadata passed to runner_shiny as `metadata`.\n"
     output_arg = outputs[0] if len(outputs) == 1 else list(outputs)
@@ -147,6 +149,7 @@ def runner_shiny(
 
     from shiny import App, reactive, render, ui
 
+    from ._pickers import picker_server, picker_ui
     from ._shiny import explorer_tabs, file_grid, plot_controls, plot_server
 
     app_ui = ui.page_sidebar(
@@ -160,10 +163,11 @@ def runner_shiny(
             ui.input_selectize("simulations", "Simulations", [], multiple=True),
             ui.input_selectize("filter_parameters", "Filter by parameters", [], multiple=True),
             ui.output_ui("parameter_filters"),
-            ui.input_selectize("outputs", "Outputs shared by selected jobs", [], multiple=True),
+            picker_ui("outputs", "Outputs shared by selected jobs", "output"),
             ui.input_action_button("refresh", "Refresh files"),
             ui.hr(),
-            plot_controls(_RUNNER_FACETS, _RUNNER_COLOUR, _RUNNER_DIMENSIONS),
+            plot_controls(_RUNNER_FACETS, _RUNNER_COLOUR, _RUNNER_DIMENSIONS,
+                          show_observations=observations is not None),
             width=345,
         ),
         ui.output_ui("availability"),
@@ -181,6 +185,8 @@ def runner_shiny(
         catalog_result = reactive.value(Result(_EMPTY))
         snapshot = reactive.value(_Snapshot())
         shared_outputs = reactive.value(())
+        selected_outputs = picker_server("outputs", shared_outputs.get, item="output", preferred="dave_lai",
+                                         observations=observations)
         cache = SelectedData()
         last_job_choices: dict[str, tuple[str, ...]] = {}
 
@@ -297,18 +303,10 @@ def runner_shiny(
                 if current.outputs != shared_outputs.get():
                     shared_outputs.set(current.outputs)
 
-        @reactive.effect
-        def sync_outputs():
-            choices = shared_outputs.get()
-            default = ("dave_lai",) if "dave_lai" in choices else choices[:1]
-            with reactive.isolate():
-                selected = keep_selection(input.outputs() or (), choices, default)
-                ui.update_selectize("outputs", choices=output_choices(choices), selected=selected)
-
         @reactive.calc
         def selection():
             current = snapshot.get()
-            outputs = tuple(input.outputs() or ())
+            outputs = selected_outputs()
             if current.jobs == selected_jobs() and outputs and set(outputs) <= set(current.outputs):
                 return current, outputs
             return None
@@ -373,7 +371,7 @@ def runner_shiny(
                                      uses_metadata=metadata is not None)
 
         plot_server(input, load=load, file_keys=_FILE_KEYS, default_facets=lambda: _RUNNER_FACETS,
-                    multiple_outputs=lambda: len(input.outputs() or ()) > 1, code_for=code_for,
+                    multiple_outputs=lambda: len(selected_outputs()) > 1, code_for=code_for,
                     file_prefix="runner", default_colour=_RUNNER_COLOUR,
                     dimensions_for=partial(_plot_dimensions, runner=True), metadata=metadata)
 

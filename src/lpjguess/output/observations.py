@@ -126,6 +126,9 @@ class ObservationRegistry:
             raise TypeError("reference must be a bool")
         self._bindings[source_id, output, column] = _Binding(source_id, output, column, reference)
 
+    def _bound_outputs(self) -> set[str]:
+        return {binding.output for binding in self._bindings.values()}
+
     def _targets_monthly_series(self, output: str) -> bool:
         output_id = _output_id(output)
         return any(binding.output == output_id and binding.column == "monthly"

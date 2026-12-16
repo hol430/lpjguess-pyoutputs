@@ -8,7 +8,7 @@ import plotly.graph_objects as go
 from mizani.palettes import hue_pal
 from plotly.subplots import make_subplots
 
-from .plot import _PreparedPlot
+from .plot import _PreparedPlot, _style_observations
 
 _HOVER_FIELDS = {
     "Date": "Date", "repo": "Source", "site": "Site", "output": "Output",
@@ -41,7 +41,39 @@ def _hover_text(data: pd.DataFrame, plot: _PreparedPlot, *, observation: bool = 
     return text
 
 
-def interactive_plot(plot: _PreparedPlot) -> go.Figure:
+def _observation_trace(plot: _PreparedPlot, series: pd.DataFrame, colour: str, index: int,
+                       label: str, show_legend: bool) -> go.Scatter:
+    lines, points = series["_obs_line"].any(), series["_obs_point"].any()
+    mode = ("lines+markers" if points else "lines") if lines else "markers"
+    dashes = ("dash", "dot", "dashdot")
+    shapes = ("circle", "square", "diamond", "triangle-up", "triangle-down")
+    # Use breaks in a single trace, even for a product with many gaps.
+    dates, values, text, sizes = [], [], [], []
+    previous = None
+    fields = ["Date", "value", "_obs_segment", "_obs_point"]
+    rows = series[fields].itertuples(index=False, name=None)
+    for (date, value, segment, point), hover in zip(rows, _hover_text(series, plot, observation=True)):
+        if lines and previous is not None and segment != previous:
+            dates.append(None)
+            values.append(None)
+            text.append("")
+            sizes.append(0)
+        dates.append(date.isoformat())
+        values.append(value)
+        text.append(hover)
+        sizes.append(7 if point else 0)
+        previous = segment
+    return go.Scatter(
+        x=dates, y=values, mode=mode, name=escape(label),
+        legendgroup=f"observation:{series['observation_id'].iloc[0]}", showlegend=show_legend,
+        line={"color": colour, "dash": dashes[index % len(dashes)], "width": 3.5},
+        marker={"color": "white", "size": sizes if points and lines else 7,
+                "symbol": shapes[index % len(shapes)], "line": {"color": colour, "width": 1.8}},
+        text=text, hovertemplate="%{text}<extra></extra>", connectgaps=False,
+    )
+
+
+def interactive_plot(plot: _PreparedPlot, observation_style: str = "auto") -> go.Figure:
     panels = (list(plot.data.groupby(plot.facets, observed=True, dropna=False))
               if plot.facets else [((), plot.data)])
     count = len(panels)
@@ -65,7 +97,8 @@ def interactive_plot(plot: _PreparedPlot) -> go.Figure:
     categories = colours.cat.categories
     palette = dict(zip(categories, hue_pal()(len(categories)))) if len(categories) else {}
     labels = plot.observation_labels()
-    observation_colours = dict(zip(sorted(labels), hue_pal()(len(labels)))) if labels else {}
+    styled = _style_observations(plot, observation_style)
+    observation_indices = {source_id: i for i, source_id in enumerate(labels)}
     seen = set()
     seen_observations = set()
     for index, (_, panel) in enumerate(panels):
@@ -87,20 +120,17 @@ def interactive_plot(plot: _PreparedPlot) -> go.Figure:
             ), row=row + 1, col=col + 1)
             seen.add(group)
         if labels:
-            observations = plot.observations
+            observations = styled
             for dimension in plot.facets:
                 value = panel[dimension].iloc[0]
                 keep = observations[dimension].isna() if pd.isna(value) else observations[dimension].eq(value)
                 observations = observations.loc[keep]
-            for source_id, series in observations.groupby("observation_id", sort=False):
-                fig.add_trace(go.Scatter(
-                    x=[date.isoformat() for date in series["Date"]], y=series["value"], mode="markers",
-                    name=escape(labels[source_id]), legendgroup=f"observation:{source_id}",
-                    showlegend=source_id not in seen_observations,
-                    marker={"color": observation_colours[source_id], "size": 7,
-                            "line": {"color": "#242424", "width": 0.7}},
-                    text=_hover_text(series, plot, observation=True), hovertemplate="%{text}<extra></extra>",
-                ), row=row + 1, col=col + 1)
+            for _, series in observations.groupby("_obs_series", sort=False):
+                source_id = series["observation_id"].iloc[0]
+                colour = palette.get(series["_plot_colour"].iloc[0], "#7f7f7f")
+                trace = _observation_trace(plot, series, colour, observation_indices[source_id],
+                                           labels[source_id], source_id not in seen_observations)
+                fig.add_trace(trace, row=row + 1, col=col + 1)
                 seen_observations.add(source_id)
         # A partially filled final row can leave the bottom tick labels hidden.
         if index + cols >= count:
